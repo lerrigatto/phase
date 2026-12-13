@@ -85,7 +85,7 @@ fn ixhel_exiles_from_opponent_with_three_poison_at_end_step() {
     scenario.at_phase(Phase::PreCombatMain);
 
     let ixhel = scenario
-        .add_creature_from_oracle(P0, "Ixhel, Scion of Atraxa", 4, 4, IXHEL_ORACLE)
+        .add_creature_from_oracle(P0, "Ixhel, Scion of Atraxa", 2, 5, IXHEL_ORACLE)
         .id();
     scenario.add_card_to_library_top(P1, "Opponent Top Card");
 
@@ -142,7 +142,7 @@ fn ixhel_skips_opponent_below_poison_threshold() {
     scenario.at_phase(Phase::PreCombatMain);
 
     let ixhel = scenario
-        .add_creature_from_oracle(P0, "Ixhel, Scion of Atraxa", 4, 4, IXHEL_ORACLE)
+        .add_creature_from_oracle(P0, "Ixhel, Scion of Atraxa", 2, 5, IXHEL_ORACLE)
         .id();
     scenario.add_card_to_library_top(P1, "Opponent Top Card");
 
@@ -212,7 +212,7 @@ fn resolve_trigger_at_four_seat_table() -> CorruptedTable {
     scenario.at_phase(Phase::PreCombatMain);
 
     let ixhel = scenario
-        .add_creature_from_oracle(P0, "Ixhel, Scion of Atraxa", 4, 4, IXHEL_ORACLE)
+        .add_creature_from_oracle(P0, "Ixhel, Scion of Atraxa", 2, 5, IXHEL_ORACLE)
         .id();
     let p1_second = scenario.add_card_to_library_top(P1, "Corrupted Seat Second Card");
     let p1_top = add_green_instant_to_library_top(&mut scenario, P1, "First Corrupted Top");
