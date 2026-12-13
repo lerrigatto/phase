@@ -256,6 +256,11 @@ fn look_and_play_permission_outlives_the_until_end_of_turn_grant() {
         green,
         ..
     } = cast_hour_and_deal_combat_damage();
+    assert_eq!(
+        runner.state().objects[&attacker].trigger_definitions.len(),
+        1,
+        "reach guard: the Bears carry the granted trigger this turn"
+    );
 
     runner.advance_to_phase(Phase::Upkeep);
     let state = runner.state();
@@ -267,6 +272,10 @@ fn look_and_play_permission_outlives_the_until_end_of_turn_grant() {
     assert!(
         !state.objects[&attacker].has_keyword(&Keyword::Menace),
         "the until-end-of-turn effect ended"
+    );
+    assert!(
+        state.objects[&attacker].trigger_definitions.is_empty(),
+        "the granted trigger ended with the turn"
     );
     assert_eq!(state.objects[&green].zone, Zone::Exile);
     assert_single_any_color_grant(state, green);

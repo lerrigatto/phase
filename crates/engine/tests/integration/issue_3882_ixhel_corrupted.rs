@@ -29,7 +29,6 @@ use engine::database::CardDatabase;
 use engine::game::coverage::card_face_gaps;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::visibility::filter_state_for_viewer;
-use engine::game::zones::move_to_zone;
 use engine::types::ability::{CastingPermission, Duration, ManaSpendPermission};
 use engine::types::actions::GameAction;
 use engine::types::confirmed_misparse::ConfirmedMisparses;
@@ -192,6 +191,9 @@ struct CorruptedTable {
     p3_top: ObjectId,
     own_top: ObjectId,
     swamps: [ObjectId; 2],
+    /// A free "Destroy target creature." instant in P0's hand, so Ixhel can
+    /// leave the battlefield through a game action.
+    removal: ObjectId,
 }
 
 fn add_green_instant_to_library_top(
@@ -223,6 +225,19 @@ fn resolve_trigger_at_four_seat_table() -> CorruptedTable {
         scenario.add_basic_land(P0, ManaColor::Black),
         scenario.add_basic_land(P0, ManaColor::Black),
     ];
+    let removal = {
+        let mut card = scenario.add_spell_to_hand_from_oracle(
+            P0,
+            "Free Removal",
+            true,
+            "Destroy target creature.",
+        );
+        card.with_mana_cost(ManaCost::Cost {
+            shards: vec![],
+            generic: 0,
+        });
+        card.id()
+    };
 
     let mut runner = scenario.build();
     for (seat, poison) in [(P1, 3), (P2, 5), (P3, 2)] {
@@ -263,6 +278,7 @@ fn resolve_trigger_at_four_seat_table() -> CorruptedTable {
         p3_top,
         own_top,
         swamps,
+        removal,
     }
 }
 
@@ -446,18 +462,24 @@ fn grant_survives_ixhel_leaving_the_battlefield() {
         "First Corrupted Top"
     ));
 
-    let mut events = Vec::new();
-    move_to_zone(
-        table.runner.state_mut(),
-        table.ixhel,
-        Zone::Graveyard,
-        &mut events,
-    );
+    // CR 701.8a: a resolved destroy effect moves Ixhel to its owner's
+    // graveyard through the cast and resolve pipeline.
+    table
+        .runner
+        .cast(table.removal)
+        .target_objects(&[table.ixhel])
+        .resolve();
+    table.runner.advance_until_stack_empty();
     let state = table.runner.state();
     assert_eq!(
         state.objects[&table.ixhel].zone,
         Zone::Graveyard,
         "reach guard: Ixhel left the battlefield"
+    );
+    assert!(
+        matches!(state.waiting_for, WaitingFor::Priority { player } if player == P0),
+        "reach guard: P0 holds priority after the removal resolved; got {:?}",
+        state.waiting_for
     );
 
     assert_single_ixhel_grant(state, table.p1_top, table.ixhel);
