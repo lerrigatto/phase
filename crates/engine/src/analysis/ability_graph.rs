@@ -410,6 +410,7 @@ fn scoped_players(scope: &PlayerFilter) -> Option<&'static [PlayerId]> {
         | PlayerFilter::ParentObjectTargetOwner
         | PlayerFilter::GrantingObjectCaster
         | PlayerFilter::AnyOf { .. }
+        | PlayerFilter::AllOf { .. }
         | PlayerFilter::TargetPlayer
         | PlayerFilter::DeclaredPlayers { .. }
         | PlayerFilter::TrackedSetPossessor { .. } => None,

@@ -2584,6 +2584,14 @@ fn fmt_player_filter(pf: &PlayerFilter) -> String {
                 .collect::<Vec<_>>()
                 .join(" and ");
         }
+        // CR 102.1: `AllOf` is a recursive carrier; it must not render like the union.
+        PlayerFilter::AllOf { filters } => {
+            return filters
+                .iter()
+                .map(fmt_player_filter)
+                .collect::<Vec<_>>()
+                .join(" who are also ");
+        }
         PlayerFilter::HighestSpeed => "each player with the highest speed",
         PlayerFilter::ZoneChangedThisWay => "each player who changed a card this way",
         // CR 608.2c: the player scope and the action kind both select — "each
@@ -13336,6 +13344,20 @@ fn player_filter_feature(scope: &PlayerFilter) -> (&'static str, FeatureSupport)
                 Unhandled
             },
         ),
+        // CR 102.1 + CR 608.2c: supported only when every member is (the
+        // intersection resolves each member through `players_for_filter` /
+        // `matches_player_scope`).
+        PlayerFilter::AllOf { filters } => (
+            "AllOf",
+            if filters
+                .iter()
+                .all(|member| player_filter_feature(member).1 == Handled)
+            {
+                Handled
+            } else {
+                Unhandled
+            },
+        ),
         PlayerFilter::Opponent => ("Opponent", Handled),
         PlayerFilter::DefendingPlayer => ("DefendingPlayer", Handled),
         PlayerFilter::OpponentLostLife => ("OpponentLostLife", Handled),
@@ -18779,7 +18801,28 @@ mod tests {
                 "the triggering object's controller",
                 &PlayerFilter::TriggeringSourceController,
             ),
+            // CR 102.1: the union and the intersection over the same members
+            // must not render alike.
+            (
+                "players being attacked or opponents",
+                &PlayerFilter::AnyOf {
+                    filters: vec![PlayerFilter::BeingAttacked, PlayerFilter::Opponent],
+                },
+            ),
+            (
+                "players being attacked who are also opponents",
+                &PlayerFilter::AllOf {
+                    filters: vec![PlayerFilter::BeingAttacked, PlayerFilter::Opponent],
+                },
+            ),
         ]);
+        assert!(
+            fmt_player_filter(&PlayerFilter::AllOf {
+                filters: vec![PlayerFilter::BeingAttacked, PlayerFilter::Opponent],
+            })
+            .contains(" who are also "),
+            "the intersection renders its connective"
+        );
     }
 
     /// Assert every rendering in `cases` is pairwise distinct, naming the pair
@@ -18870,6 +18913,46 @@ mod tests {
             player_filter_feature(&PlayerFilter::BeingAttacked),
             ("BeingAttacked", FeatureSupport::Handled),
             "the live being-attacked population resolves through matches_player_scope"
+        );
+    }
+
+    /// CR 102.1 + CR 608.2c + CR 122.1f: a `player_scope` intersection is
+    /// supported only when every member is. Norn's Decree's "players being
+    /// attacked [that] are poisoned" is the supported shape; an unsupported
+    /// member makes the intersection unsupported.
+    #[test]
+    fn all_of_player_scope_folds_its_members() {
+        use super::{player_filter_feature, FeatureSupport};
+        use crate::types::ability::{
+            Comparator, CountScope, PlayerFilter, PlayerRelation, QuantityExpr, QuantityRef,
+        };
+        use crate::types::player::PlayerCounterKind;
+
+        let poisoned = PlayerFilter::PlayerAttribute {
+            relation: PlayerRelation::All,
+            attr: Box::new(QuantityRef::PlayerCounter {
+                kind: PlayerCounterKind::Poison,
+                scope: CountScope::ScopedPlayer,
+            }),
+            comparator: Comparator::GE,
+            value: Box::new(QuantityExpr::Fixed { value: 1 }),
+        };
+        assert_eq!(
+            player_filter_feature(&PlayerFilter::AllOf {
+                filters: vec![PlayerFilter::BeingAttacked, poisoned],
+            }),
+            ("AllOf", FeatureSupport::Handled),
+            "every member is supported"
+        );
+        assert_eq!(
+            player_filter_feature(&PlayerFilter::AllOf {
+                filters: vec![
+                    PlayerFilter::BeingAttacked,
+                    PlayerFilter::ZoneChangedThisWay
+                ],
+            }),
+            ("AllOf", FeatureSupport::Unhandled),
+            "an unsupported member makes the intersection unsupported"
         );
     }
 

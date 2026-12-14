@@ -8845,6 +8845,7 @@ fn strip_performed_action_this_way_clause(
         | PlayerFilter::BeingAttacked
         | PlayerFilter::AllExcept { .. }
         | PlayerFilter::AnyOf { .. }
+        | PlayerFilter::AllOf { .. }
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
         | PlayerFilter::PerformedActionThisWay { .. }

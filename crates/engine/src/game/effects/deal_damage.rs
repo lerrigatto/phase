@@ -6690,15 +6690,18 @@ fn collect_matching_players(
                             source_id,
                         )
                     }
-                    // CR 102.1 + CR 608.2c: the union of the members, answered
-                    // member by member by the generic predicate authority.
-                    PlayerFilter::AnyOf { .. } => crate::game::effects::matches_player_scope(
-                        state,
-                        p.id,
-                        &player_filter,
-                        source_controller,
-                        source_id,
-                    ),
+                    // CR 102.1 + CR 608.2c: the union / intersection of the
+                    // members, answered member by member by the generic
+                    // predicate authority.
+                    PlayerFilter::AnyOf { .. } | PlayerFilter::AllOf { .. } => {
+                        crate::game::effects::matches_player_scope(
+                            state,
+                            p.id,
+                            &player_filter,
+                            source_controller,
+                            source_id,
+                        )
+                    }
                     PlayerFilter::Opponent => p.id != source_controller,
                     PlayerFilter::DefendingPlayer => {
                         crate::game::targeting::resolve_event_context_target_for_event_or_state(
@@ -7150,15 +7153,18 @@ fn collect_each_player_damage<'a>(
                             *relation,
                         ) && !excluded.contains(&p.id)
                     }
-                    // CR 102.1 + CR 608.2c: the union of the members, answered
-                    // member by member by the generic predicate authority.
-                    PlayerFilter::AnyOf { .. } => crate::game::effects::matches_player_scope(
-                        state,
-                        p.id,
-                        &player_filter,
-                        ability.controller,
-                        ability.source_id,
-                    ),
+                    // CR 102.1 + CR 608.2c: the union / intersection of the
+                    // members, answered member by member by the generic
+                    // predicate authority.
+                    PlayerFilter::AnyOf { .. } | PlayerFilter::AllOf { .. } => {
+                        crate::game::effects::matches_player_scope(
+                            state,
+                            p.id,
+                            &player_filter,
+                            ability.controller,
+                            ability.source_id,
+                        )
+                    }
                     PlayerFilter::Opponent => p.id != ability.controller,
                     PlayerFilter::DefendingPlayer => {
                         crate::game::targeting::resolve_event_context_target_for_event_or_state(

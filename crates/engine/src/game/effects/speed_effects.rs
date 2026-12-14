@@ -294,6 +294,28 @@ pub(crate) fn players_for_filter(
             }
             players
         }
+        // CR 102.1 + CR 608.2c: the intersection of the members, each resolved by its
+        // own ability-aware verdict here. A player is kept only when every member
+        // names it; the first member's first-seen order is kept and duplicates are
+        // dropped. An empty member list names nobody.
+        PlayerFilter::AllOf { filters } => {
+            let Some((first, rest)) = filters.split_first() else {
+                return Vec::new();
+            };
+            let rest_sets: Vec<Vec<PlayerId>> = rest
+                .iter()
+                .map(|member| players_for_filter(state, member, ability))
+                .collect();
+            players_for_filter(state, first, ability)
+                .into_iter()
+                .filter(|player| rest_sets.iter().all(|set| set.contains(player)))
+                .fold(Vec::new(), |mut acc, player| {
+                    if !acc.contains(&player) {
+                        acc.push(player);
+                    }
+                    acc
+                })
+        }
         // CR 115.1 + CR 608.2b: the first declared player target of the
         // resolving ability (root-chain fallback included); names nobody when
         // none is declared or that player has left the game.

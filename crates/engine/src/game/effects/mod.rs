@@ -512,6 +512,15 @@ pub fn matches_player_scope(
                     PlayerFilter::AnyOf { filters } => filters
                         .iter()
                         .any(|f| matches_player_scope(state, p.id, f, controller, source_id)),
+                    // CR 102.1 + CR 608.2c: predicate form of the intersection — a
+                    // player matches when every member names it; an empty member
+                    // list names nobody.
+                    PlayerFilter::AllOf { filters } => {
+                        !filters.is_empty()
+                            && filters.iter().all(|f| {
+                                matches_player_scope(state, p.id, f, controller, source_id)
+                            })
+                    }
                     // CR 102.2 / CR 102.3: "opponent" is a game-topology
                     // relation, not raw player-ID inequality. In team
                     // multiplayer a teammate is neither the controller nor an
@@ -16022,8 +16031,8 @@ fn scope_keeps_scoped_whole_hand_shuffle_local(scope: &PlayerFilter) -> bool {
         PlayerFilter::AllExcept { exclude, .. } => {
             scope_keeps_scoped_whole_hand_shuffle_local(exclude)
         }
-        // The union keeps the pair local only when every member does.
-        PlayerFilter::AnyOf { filters } => filters
+        // A union or an intersection keeps the pair local only when every member does.
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => filters
             .iter()
             .all(scope_keeps_scoped_whole_hand_shuffle_local),
     }
@@ -19306,8 +19315,10 @@ fn player_filter_references_tracked_set(filter: &PlayerFilter) -> bool {
         PlayerFilter::AllExcept { exclude, .. } => {
             player_filter_references_tracked_set(exclude)
         }
-        // The union needs the set when any member does.
-        PlayerFilter::AnyOf { filters } => filters.iter().any(player_filter_references_tracked_set),
+        // A union or an intersection needs the set when any member does.
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
+            filters.iter().any(player_filter_references_tracked_set)
+        }
     }
 }
 
@@ -36650,6 +36661,7 @@ pub(crate) fn player_scope_members(
         | PlayerFilter::ParentObjectTargetController
         | PlayerFilter::ParentObjectTargetOwner
         | PlayerFilter::AnyOf { .. }
+        | PlayerFilter::AllOf { .. }
         | PlayerFilter::TargetPlayer
         | PlayerFilter::DeclaredPlayers { .. } => {
             // CR 608.2c + CR 109.4 + CR 608.2h: these anchors are all
@@ -36663,8 +36675,8 @@ pub(crate) fn player_scope_members(
             // unavailable). Route through the ability-aware
             // `speed_effects::players_for_filter`, then re-impose APNAP order by
             // intersecting against the apnap sequence. CR 115.1 + CR 101.4:
-            // `AnyOf` resolves every member ability-aware; `TargetPlayer` reads
-            // `ability.targets`.
+            // `AnyOf`/`AllOf` resolve every member ability-aware; `TargetPlayer`
+            // reads `ability.targets`.
             let set =
                 crate::game::effects::speed_effects::players_for_filter(state, scope, ability);
             apnap.into_iter().filter(|pid| set.contains(pid)).collect()
@@ -39442,6 +39454,14 @@ fn scoped_player_matches_filter(
         PlayerFilter::AnyOf { filters } => filters
             .iter()
             .any(|f| scoped_player_matches_filter(state, ability, candidate, f)),
+        // CR 102.1 + CR 608.2c: the intersection — every member must name the
+        // candidate; an empty member list names nobody.
+        PlayerFilter::AllOf { filters } => {
+            !filters.is_empty()
+                && filters
+                    .iter()
+                    .all(|f| scoped_player_matches_filter(state, ability, candidate, f))
+        }
         PlayerFilter::OpponentLostLife => {
             crate::game::players::is_opponent(state, controller, candidate)
                 && state
@@ -78686,6 +78706,54 @@ mod tests {
                 "opponent without matching history must fail {filter:?}"
             );
         }
+    }
+
+    /// CR 102.1 + CR 608.2c: the decline-tail evaluator answers `AllOf` as the
+    /// intersection of its members — every member must name the candidate, and
+    /// an empty member list names nobody.
+    #[test]
+    fn scoped_player_matches_filter_all_of_is_an_intersection() {
+        let state = GameState::new_two_player(42);
+        let definition = AbilityDefinition::new(
+            AbilityKind::Spell,
+            Effect::Draw {
+                count: QuantityExpr::Fixed { value: 1 },
+                target: TargetFilter::Controller,
+            },
+        );
+        let ability = build_resolved_from_def(&definition, ObjectId(9000), PlayerId(0));
+
+        let controller_and_all = PlayerFilter::AllOf {
+            filters: vec![PlayerFilter::Controller, PlayerFilter::All],
+        };
+        assert!(scoped_player_matches_filter(
+            &state,
+            &ability,
+            PlayerId(0),
+            &controller_and_all
+        ));
+
+        let controller_and_opponent = PlayerFilter::AllOf {
+            filters: vec![PlayerFilter::Controller, PlayerFilter::Opponent],
+        };
+        for candidate in [PlayerId(0), PlayerId(1)] {
+            assert!(
+                !scoped_player_matches_filter(
+                    &state,
+                    &ability,
+                    candidate,
+                    &controller_and_opponent
+                ),
+                "disjoint members must name nobody, but named {candidate:?}"
+            );
+        }
+
+        assert!(!scoped_player_matches_filter(
+            &state,
+            &ability,
+            PlayerId(0),
+            &PlayerFilter::AllOf { filters: vec![] }
+        ));
     }
 
     /// CR 102.3 (issue #4361): in Two-Headed Giant, the caster's TEAMMATE is not

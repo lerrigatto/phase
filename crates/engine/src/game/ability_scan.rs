@@ -6964,7 +6964,7 @@ fn scan_player_filter(x: &PlayerFilter, mode: ScanMode) -> Axes<'_> {
             acc = acc.or(scan_player_filter(exclude, mode));
             acc
         }
-        PlayerFilter::AnyOf { filters } => filters
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => filters
             .iter()
             .fold(Axes::NONE, |acc, f| acc.or(scan_player_filter(f, mode))),
         // CR 115.1: a declared-target read, the same read as
@@ -16334,6 +16334,24 @@ mod attacked_referent_scan_tests {
                 !inert.sibling.is_read() && !inert.event && !inert.projected,
                 "contrast: {mode:?}"
             );
+        }
+    }
+
+    /// CR 102.1 + CR 608.2c: an intersection reads what any member reads, so its
+    /// scan axes are the union of the members' axes.
+    #[test]
+    fn all_of_scan_axes_are_the_union_of_members() {
+        let attacked_controller = PlayerFilter::AllOf {
+            filters: vec![PlayerFilter::Controller, PlayerFilter::BeingAttacked],
+        };
+        let controller_only = PlayerFilter::AllOf {
+            filters: vec![PlayerFilter::Controller],
+        };
+        for mode in [ScanMode::Conservative, ScanMode::LoopFirewall] {
+            let axes = scan_player_filter(&attacked_controller, mode);
+            assert!(axes.sibling.is_read(), "{mode:?}");
+            let inert = scan_player_filter(&controller_only, mode);
+            assert!(!inert.sibling.is_read(), "contrast: {mode:?}");
         }
     }
 }

@@ -3532,17 +3532,19 @@ fn player_filter_contains_input(
             false,
             None,
         ),
-        PlayerFilter::AnyOf { filters } => filters.iter().any(|f| {
-            player_filter_contains_input(
-                f,
-                predicate,
-                raw_reference,
-                scalar_filter,
-                population_leaf,
-                false,
-                None,
-            )
-        }),
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
+            filters.iter().any(|f| {
+                player_filter_contains_input(
+                    f,
+                    predicate,
+                    raw_reference,
+                    scalar_filter,
+                    population_leaf,
+                    false,
+                    None,
+                )
+            })
+        }
         PlayerFilter::Controller
         | PlayerFilter::Opponent
         | PlayerFilter::DefendingPlayer

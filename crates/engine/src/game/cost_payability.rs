@@ -143,7 +143,7 @@ fn player_filter_has_x_mana_value_constraint(player: &PlayerFilter) -> bool {
         PlayerFilter::AllExcept { exclude, .. } => {
             player_filter_has_x_mana_value_constraint(exclude)
         }
-        PlayerFilter::AnyOf { filters } => filters
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => filters
             .iter()
             .any(player_filter_has_x_mana_value_constraint),
         PlayerFilter::OpponentDealtDamage { source, .. } => source
@@ -195,6 +195,12 @@ fn relax_x_mana_value_constraint_player(player: &PlayerFilter) -> PlayerFilter {
             relation: *relation,
         },
         PlayerFilter::AnyOf { filters } => PlayerFilter::AnyOf {
+            filters: filters
+                .iter()
+                .map(relax_x_mana_value_constraint_player)
+                .collect(),
+        },
+        PlayerFilter::AllOf { filters } => PlayerFilter::AllOf {
             filters: filters
                 .iter()
                 .map(relax_x_mana_value_constraint_player)

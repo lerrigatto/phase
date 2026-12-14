@@ -21595,7 +21595,7 @@ fn count_scope_binding_diverges(scope: &crate::types::ability::CountScope) -> bo
 pub(crate) fn player_filter_binding_diverges(player: &PlayerFilter, reader: BindingReader) -> bool {
     match player {
         PlayerFilter::AllExcept { exclude, .. } => player_filter_binding_diverges(exclude, reader),
-        PlayerFilter::AnyOf { filters } => filters
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => filters
             .iter()
             .any(|filter| player_filter_binding_diverges(filter, reader)),
         // CR 109.4 + CR 115.1 + CR 601.2a: the anchor lives on the resolving ability
@@ -25280,9 +25280,10 @@ fn evaluate_trigger_condition_with_source(
             | PlayerFilter::All
             // CR 608.2c: a set-valued "all players except an anchor" population
             // has no single-player "whose turn" semantic. Fail-closed. A union
-            // of player sets is likewise set-valued.
+            // or intersection of player sets is likewise set-valued.
             | PlayerFilter::AllExcept { .. }
             | PlayerFilter::AnyOf { .. }
+            | PlayerFilter::AllOf { .. }
             | PlayerFilter::HighestSpeed
             | PlayerFilter::ZoneChangedThisWay
             | PlayerFilter::PerformedActionThisWay { .. }

@@ -2513,7 +2513,9 @@ fn legacy_player_filter(x: &PlayerFilter) -> bool {
             exclude,
             relation: _,
         } => legacy_player_filter(exclude),
-        PlayerFilter::AnyOf { filters } => filters.iter().any(legacy_player_filter),
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
+            filters.iter().any(legacy_player_filter)
+        }
         // The damage-source narrowing is a nested object population.
         PlayerFilter::OpponentDealtDamage { source, .. } => {
             source.as_deref().is_some_and(legacy_target_filter)
@@ -8461,7 +8463,7 @@ fn rw_player_filter(x: &PlayerFilter) -> RwProfile {
             exclude,
             relation: _,
         } => rw_player_filter(exclude),
-        PlayerFilter::AnyOf { filters } => {
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
             let mut p = RwProfile::empty();
             for f in filters {
                 p.merge(rw_player_filter(f));
@@ -12042,6 +12044,26 @@ mod attacked_referent_classification_tests {
         // Contrast: OAEP's per-source AttachedTo anchor makes it member-bound.
         assert!(
             rw_player_filter(&PlayerFilter::OpponentAttackingEnchantedPlayer).reads_member_bound()
+        );
+    }
+
+    /// CR 102.1 + CR 608.2c: an intersection reads what any member reads, so its
+    /// profile is the union (merge) of the members' profiles.
+    #[test]
+    fn all_of_rw_profile_is_the_union_of_members() {
+        let read = rw_player_filter(&PlayerFilter::AllOf {
+            filters: vec![PlayerFilter::Controller, PlayerFilter::BeingAttacked],
+        });
+        assert!(
+            read.reads_board.turn_structure && read.reads_board.set_membership,
+            "the BeingAttacked member's combat reads must survive the intersection"
+        );
+
+        // Contrast: the Controller member alone reads no combat structure.
+        assert!(
+            !rw_player_filter(&PlayerFilter::Controller)
+                .reads_board
+                .turn_structure
         );
     }
 }

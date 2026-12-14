@@ -10527,7 +10527,9 @@ pub fn player_filter_contains(filter: &PlayerFilter, leaf: &dyn Fn(&TargetFilter
         PlayerFilter::OpponentDealtDamage { source, .. } => source.as_deref().is_some_and(recurse),
         PlayerFilter::ControlsCount { filter, .. } => recurse(filter),
         PlayerFilter::TrackedSetPossessor { filter, .. } => recurse(filter),
-        PlayerFilter::AnyOf { filters } => filters.iter().any(|f| player_filter_contains(f, leaf)),
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
+            filters.iter().any(|f| player_filter_contains(f, leaf))
+        }
         // The excluded players are themselves a player filter, which can box
         // a `TargetFilter` of its own (e.g. `ControlsCount { filter }`).
         PlayerFilter::AllExcept { exclude, .. } => player_filter_contains(exclude, leaf),
@@ -10843,7 +10845,7 @@ pub fn player_filter_grammar_any(
         }
         PlayerFilter::TrackedSetPossessor { filter, .. } => filter_grammar_any(filter, visit),
         PlayerFilter::AllExcept { exclude, .. } => player_filter_grammar_any(exclude, visit),
-        PlayerFilter::AnyOf { filters } => {
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
             filters.iter().any(|f| player_filter_grammar_any(f, visit))
         }
         PlayerFilter::Controller
@@ -11588,17 +11590,19 @@ pub fn rewrite_player_filter_props<C>(
             false,
             None,
         ),
-        PlayerFilter::AnyOf { filters } => filters.iter_mut().for_each(|f| {
-            rewrite_player_filter_props(
-                f,
-                rewrite_node,
-                rewrite,
-                post_property,
-                complete,
-                false,
-                None,
-            )
-        }),
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
+            filters.iter_mut().for_each(|f| {
+                rewrite_player_filter_props(
+                    f,
+                    rewrite_node,
+                    rewrite,
+                    post_property,
+                    complete,
+                    false,
+                    None,
+                )
+            })
+        }
         PlayerFilter::Controller
         | PlayerFilter::Opponent
         | PlayerFilter::DefendingPlayer
@@ -14145,7 +14149,7 @@ fn player_filter_has_unsupported_selected_ref(player: &PlayerFilter) -> bool {
         PlayerFilter::TrackedSetPossessor { filter, .. } => {
             target_filter_has_unsupported_selected_ref(filter, true)
         }
-        PlayerFilter::AnyOf { filters } => filters
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => filters
             .iter()
             .any(player_filter_has_unsupported_selected_ref),
         PlayerFilter::AllExcept {
@@ -17374,6 +17378,16 @@ pub enum PlayerFilter {
     /// subjects ('you and target opponent each …') stamp
     /// `AnyOf[Controller, <member>]`.
     AnyOf { filters: Vec<PlayerFilter> },
+    /// CR 102.1 + CR 608.2c: the intersection of `filters`. A player is in the
+    /// set iff every member names it, each by its own semantics; an empty member
+    /// list names nobody (fail-closed — no Oracle text produces one). The dual
+    /// of `AnyOf`. Resolved by the ability-aware
+    /// `speed_effects::players_for_filter` (members resolved there; the first
+    /// member's first-seen order is kept); the player_scope driver routes it
+    /// there and re-imposes APNAP order (CR 101.4). `matches_player_scope`
+    /// answers every-member. Read classifiers take the union of the members'
+    /// reads. Class: "players being attacked [that] are poisoned" — Norn's Decree.
+    AllOf { filters: Vec<PlayerFilter> },
     /// CR 115.1 + CR 601.2c: the first declared PLAYER target of the resolving
     /// ability, read through `filter::target_player_from_ability_or_root`, the
     /// same read as `ControllerRef::TargetPlayer`, root-chain fallback included.
@@ -31482,7 +31496,8 @@ fn quantity_ref_recipient_read_with(
             | PlayerFilter::OpponentDealtDamage { .. }
             | PlayerFilter::ControlsCount { .. }
             | PlayerFilter::TrackedSetPossessor { .. }
-            | PlayerFilter::AnyOf { .. } => RecipientRead::Unread,
+            | PlayerFilter::AnyOf { .. }
+            | PlayerFilter::AllOf { .. } => RecipientRead::Unread,
         },
         // Filter-bearing members use records, fresh contexts, or target-slot
         // metadata, not the live recipient binding. Sacrifice/token/entry filters
@@ -54651,6 +54666,23 @@ mod tests {
             serde_json::json!({
                 "type": "AnyOf",
                 "filters": [{ "type": "Controller" }, { "type": "TargetPlayer" }]
+            })
+        );
+        let deserialized: PlayerFilter = serde_json::from_value(json).unwrap();
+        assert_eq!(deserialized, filter);
+    }
+
+    #[test]
+    fn player_filter_all_of_round_trip() {
+        let filter = PlayerFilter::AllOf {
+            filters: vec![PlayerFilter::BeingAttacked, PlayerFilter::Controller],
+        };
+        let json = serde_json::to_value(&filter).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "AllOf",
+                "filters": [{ "type": "BeingAttacked" }, { "type": "Controller" }]
             })
         );
         let deserialized: PlayerFilter = serde_json::from_value(json).unwrap();
