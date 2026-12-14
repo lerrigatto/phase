@@ -333,9 +333,9 @@ fn norns_decree_combat_damage_poisons_the_attacking_opponent_once() {
     assert_eq!(poison(&runner, P2), 0, "never an uninvolved player");
 }
 
-/// Drive combat with no blocks until the combat damage trigger is on the stack
-/// in the combat damage step.
-fn reach_combat_damage_trigger(runner: &mut GameRunner) {
+/// Drive combat, declaring `blocks` (blocker, attacker), until the combat
+/// damage trigger is on the stack in the combat damage step.
+fn reach_combat_damage_trigger(runner: &mut GameRunner, blocks: &[(ObjectId, ObjectId)]) {
     for _ in 0..60 {
         if runner.state().phase == Phase::CombatDamage && !runner.state().stack.is_empty() {
             return;
@@ -344,9 +344,9 @@ fn reach_combat_damage_trigger(runner: &mut GameRunner) {
             WaitingFor::DeclareBlockers { .. } => {
                 runner
                     .act(GameAction::DeclareBlockers {
-                        assignments: vec![],
+                        assignments: blocks.to_vec(),
                     })
-                    .expect("no blocks");
+                    .expect("declare blocks");
             }
             _ => {
                 runner
@@ -433,7 +433,7 @@ fn build_steal_after_damage(attacker_count: usize) -> (GameRunner, Vec<ObjectId>
 fn norns_decree_stolen_attacker_still_poisons_the_attacking_opponent() {
     let (mut runner, attackers, ray_of_command) = build_steal_after_damage(1);
     let p0_life = runner.life(P0);
-    reach_combat_damage_trigger(&mut runner);
+    reach_combat_damage_trigger(&mut runner, &[]);
     assert_eq!(
         runner.life(P0),
         p0_life - 2,
@@ -454,7 +454,7 @@ fn norns_decree_stolen_attacker_still_poisons_the_attacking_opponent() {
 fn norns_decree_one_stolen_attacker_of_two_still_poisons_the_attacking_opponent() {
     let (mut runner, attackers, ray_of_command) = build_steal_after_damage(2);
     let p0_life = runner.life(P0);
-    reach_combat_damage_trigger(&mut runner);
+    reach_combat_damage_trigger(&mut runner, &[]);
     assert_eq!(
         runner.life(P0),
         p0_life - 4,
@@ -475,4 +475,111 @@ fn norns_decree_one_stolen_attacker_of_two_still_poisons_the_attacking_opponent(
         0,
         "not the stolen Bear's new controller"
     );
+}
+
+const GEIST_OF_SAINT_TRAFT_ORACLE: &str = "Hexproof (This creature can't be the target of spells \
+or abilities your opponents control.)\nWhenever Geist of Saint Traft attacks, create a 4/4 white \
+Angel creature token with flying that's tapped and attacking. Exile that token at end of combat.";
+
+/// A two-player game with the Decree and a 0/4 Wall on P0's side, the real
+/// Geist of Saint Traft attacking P0 for P1, and the real Ray of Command in
+/// P0's hand. Returns the runner at P1's declared attack plus the Geist, the
+/// Wall and Ray of Command.
+fn build_geist_attack() -> (GameRunner, ObjectId, ObjectId, ObjectId) {
+    let (mut scenario, _) = build(2, P0, 0);
+    let geist = scenario
+        .add_creature_from_oracle(
+            P1,
+            "Geist of Saint Traft",
+            6,
+            2,
+            GEIST_OF_SAINT_TRAFT_ORACLE,
+        )
+        .id();
+    let wall = scenario.add_creature(P0, "Wall", 0, 4).id();
+    let ray_of_command = scenario
+        .add_spell_to_hand_from_oracle(P0, "Ray of Command", true, RAY_OF_COMMAND_ORACLE)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 3,
+        })
+        .id();
+    let mut runner = scenario.build();
+    declare(&mut runner, &[(geist, AttackTarget::Player(P0))]);
+    (runner, geist, wall, ray_of_command)
+}
+
+/// Resolve the Geist's attack trigger and return the Angel token it created
+/// tapped and attacking (CR 508.4: never declared as an attacker).
+fn geist_angel_token(runner: &mut GameRunner) -> ObjectId {
+    assert_eq!(
+        runner.stack_names(),
+        vec!["Geist of Saint Traft".to_string()],
+        "reach guard: the Geist's attack trigger is on the stack"
+    );
+    runner.advance_until_stack_empty();
+    let angels: Vec<ObjectId> = runner
+        .state()
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|id| {
+            let obj = &runner.state().objects[id];
+            obj.is_token && obj.name == "Angel" && obj.controller == P1 && obj.tapped
+        })
+        .collect();
+    assert_eq!(angels.len(), 1, "the Geist created one tapped Angel token");
+    angels[0]
+}
+
+/// R10c: a creature put onto the battlefield attacking has no declaration
+/// record; its controller at the damage event is still the damage record's
+/// (CR 510.2 + CR 608.2h). P0's Wall blocks the Geist, so only P1's Angel
+/// token deals combat damage to P0; P0 then takes the token with Ray of
+/// Command before the trigger resolves. P1 gets the poison counter, not P0.
+#[test]
+fn norns_decree_stolen_attacking_token_still_poisons_the_attacking_opponent() {
+    let (mut runner, geist, wall, ray_of_command) = build_geist_attack();
+    let angel = geist_angel_token(&mut runner);
+    let p0_life = runner.life(P0);
+    reach_combat_damage_trigger(&mut runner, &[(wall, geist)]);
+    assert_eq!(
+        runner.life(P0),
+        p0_life - 4,
+        "reach guard: only the Angel token dealt combat damage to P0"
+    );
+
+    steal_with_ray_of_command(&mut runner, ray_of_command, angel);
+    settle(&mut runner);
+
+    assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
+    assert_eq!(poison(&runner, P0), 0, "not the token's new controller");
+}
+
+/// R10c (mixed pair): the declared Geist and its Angel token both deal combat
+/// damage to P0 in one batched event; the token is stolen before the trigger
+/// resolves. Both sources were P1's at the damage event, so P1 gets exactly
+/// one poison counter.
+#[test]
+fn norns_decree_stolen_token_beside_declared_attacker_still_poisons_once() {
+    let (mut runner, geist, _wall, ray_of_command) = build_geist_attack();
+    let angel = geist_angel_token(&mut runner);
+    let p0_life = runner.life(P0);
+    reach_combat_damage_trigger(&mut runner, &[]);
+    assert_eq!(
+        runner.life(P0),
+        p0_life - 10,
+        "reach guard: the Geist and the Angel token both dealt combat damage to P0"
+    );
+
+    steal_with_ray_of_command(&mut runner, ray_of_command, angel);
+    assert_eq!(
+        runner.state().objects[&geist].controller,
+        P1,
+        "reach guard: the Geist stays with P1"
+    );
+    settle(&mut runner);
+
+    assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
+    assert_eq!(poison(&runner, P0), 0, "not the token's new controller");
 }

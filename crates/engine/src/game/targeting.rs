@@ -3270,12 +3270,15 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
             .collect(),
         // CR 120.1 + CR 510.2: one combat damage event per player per step.
         GameEvent::CombatDamageDealtToPlayer {
+            player_id,
             source_amounts,
             source_incarnations,
             ..
         } => source_amounts
             .iter()
-            .map(|&(id, _)| combat_damage_source_controller(state, source_incarnations, id))
+            .map(|&source| {
+                combat_damage_source_controller(state, *player_id, source_incarnations, source)
+            })
             .collect(),
         // Every other event names at most a single source; the existing
         // single-source path in `event_referent_controller` handles it.
@@ -3294,38 +3297,34 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
         })
 }
 
-/// CR 510.1a + CR 506.4: the controller of a combat damage source as of the
-/// damage event. Only an attacking creature deals combat damage to a player,
-/// and a control change removes a creature from combat, so the source's
-/// controller is the one recorded when that incarnation was declared as an
-/// attacker; a later control change does not move "that opponent". A source
-/// with no declaration record (put onto the battlefield attacking, or a legacy
-/// event without incarnations) falls back to the incarnation read, else its
-/// last-known information (CR 608.2h).
+/// CR 510.2 + CR 608.2h: the controller of a combat damage source as of the
+/// damage event, read from the damage record snapshotted when the damage was
+/// dealt; a later control change (Ray of Command) does not move "that
+/// opponent". Without a record (a legacy event), the incarnation read, else
+/// last-known information.
 fn combat_damage_source_controller(
     state: &GameState,
+    player_id: PlayerId,
     source_incarnations: &[crate::types::identifiers::ObjectIncarnationRef],
-    source_id: ObjectId,
+    (source_id, amount): (ObjectId, u32),
 ) -> Option<PlayerId> {
     let incarnation =
         crate::game::trigger_matchers::combat_source_incarnation(source_incarnations, source_id);
-    incarnation
-        .and_then(|incarnation| {
-            state
-                .attacker_declarations_this_turn
-                .iter()
-                .rev()
-                .find(|record| {
-                    record.object_id == source_id && record.incarnation == Some(incarnation)
-                })
-                .map(|record| record.lki.controller)
+    crate::game::filter::damage_record_for_event(
+        state,
+        source_id,
+        incarnation,
+        &TargetRef::Player(player_id),
+        amount,
+        true,
+    )
+    .map(|record| record.source_controller)
+    .or_else(|| {
+        incarnation.and_then(|incarnation| {
+            crate::game::ability_utils::incarnation_controller(state, source_id, incarnation)
         })
-        .or_else(|| {
-            incarnation.and_then(|incarnation| {
-                crate::game::ability_utils::incarnation_controller(state, source_id, incarnation)
-            })
-        })
-        .or_else(|| crate::game::ability_utils::last_known_permanent_controller(state, source_id))
+    })
+    .or_else(|| crate::game::ability_utils::last_known_permanent_controller(state, source_id))
 }
 
 /// CR 509.1 + CR 603.2c: return the exact blocker referent when a narrowed
