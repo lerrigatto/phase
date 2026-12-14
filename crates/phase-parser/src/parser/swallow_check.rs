@@ -54,7 +54,7 @@ use crate::types::ability::{
     CombatRelationSubject, Comparator, ContinuousModification, CopyManaValueLimit,
     CopyRetargetPermission, DamageModification, DelayedTriggerCondition, Duration, Effect,
     FilterProp, ManaProduction, ModalSelectionConstraint, OpponentMayScope, ParsedCondition,
-    PerPlayerScope, PlayerFilter, QuantityExpr, QuantityRef, ReplacementCondition,
+    PerPlayerScope, PlayerFilter, PlayerScope, QuantityExpr, QuantityRef, ReplacementCondition,
     ReplacementDefinition, ReplacementMode, RestrictionExpiry, SpellStackToGraveyardReplacement,
     StaticCondition, StaticDefinition, TargetFilter, TargetReadOrigin, ThisWayCause, TieResolution,
     TriggerCondition, TriggerConstraint, TriggerDefinition, TypeFilter, UnlessPayScaling,
