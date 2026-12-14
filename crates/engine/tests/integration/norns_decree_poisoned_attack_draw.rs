@@ -20,8 +20,10 @@
 
 use engine::game::combat::AttackTarget;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
-use engine::types::game_state::WaitingFor;
+use engine::types::events::GameEvent;
+use engine::types::game_state::{CombatDamageAssignmentMode, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
@@ -334,7 +336,8 @@ fn norns_decree_combat_damage_poisons_the_attacking_opponent_once() {
 }
 
 /// Drive combat, declaring `blocks` (blocker, attacker), until the combat
-/// damage trigger is on the stack in the combat damage step.
+/// damage trigger is on the stack in the combat damage step. A trampler
+/// assigns each blocker its lethal minimum and the rest to the player.
 fn reach_combat_damage_trigger(runner: &mut GameRunner, blocks: &[(ObjectId, ObjectId)]) {
     for _ in 0..60 {
         if runner.state().phase == Phase::CombatDamage && !runner.state().stack.is_empty() {
@@ -347,6 +350,25 @@ fn reach_combat_damage_trigger(runner: &mut GameRunner, blocks: &[(ObjectId, Obj
                         assignments: blocks.to_vec(),
                     })
                     .expect("declare blocks");
+            }
+            WaitingFor::AssignCombatDamage {
+                total_damage,
+                blockers,
+                ..
+            } => {
+                let assignments: Vec<(ObjectId, u32)> = blockers
+                    .iter()
+                    .map(|slot| (slot.blocker_id, slot.lethal_minimum))
+                    .collect();
+                let assigned: u32 = assignments.iter().map(|(_, amount)| amount).sum();
+                runner
+                    .act(GameAction::AssignCombatDamage {
+                        mode: CombatDamageAssignmentMode::Normal,
+                        assignments,
+                        trample_damage: total_damage - assigned,
+                        controller_damage: 0,
+                    })
+                    .expect("assign lethal to blockers, the rest tramples over");
             }
             _ => {
                 runner
@@ -582,4 +604,107 @@ fn norns_decree_stolen_token_beside_declared_attacker_still_poisons_once() {
 
     assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
     assert_eq!(poison(&runner, P0), 0, "not the token's new controller");
+}
+
+const JADE_MONOLITH_ORACLE: &str = "{1}: The next time a source of your choice would deal damage \
+to target creature this turn, that source deals that damage to you instead.";
+
+const COLOSSAL_DREADMAW_ORACLE: &str = "Trample (This creature can deal excess combat damage to \
+the player or planeswalker it's attacking.)";
+
+/// R10d: one source's two combat damage legs to one player in one step fold
+/// into one summed batch entry (CR 510.2), while each leg writes its own
+/// damage record. P0's Jade Monolith redirects the Colossal Dreadmaw's lethal
+/// share to P0's blocking Wall onto P0 (CR 614.1a), and the trample excess
+/// also goes to P0 (CR 702.19b). P0 then takes the Dreadmaw with Ray of
+/// Command; "that opponent" is still P1, the controller at the damage event
+/// (CR 608.2h), so P1 gets the poison counter and P0 gets none.
+#[test]
+fn norns_decree_stolen_trampler_with_redirected_share_still_poisons_the_attacking_opponent() {
+    let (mut scenario, _) = build(2, P0, 0);
+    let dreadmaw = scenario
+        .add_creature(P1, "Colossal Dreadmaw", 6, 6)
+        .from_oracle_text_with_keywords(&["Trample"], COLOSSAL_DREADMAW_ORACLE)
+        .id();
+    let wall = scenario.add_creature(P0, "Wall", 0, 4).id();
+    let jade_monolith = scenario
+        .add_artifact_from_oracle(P0, "Jade Monolith", JADE_MONOLITH_ORACLE)
+        .id();
+    let ray_of_command = scenario
+        .add_spell_to_hand_from_oracle(P0, "Ray of Command", true, RAY_OF_COMMAND_ORACLE)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 3,
+        })
+        .id();
+    let mut runner = scenario.build();
+
+    // P0 sets up the redirection shield on the Wall, choosing the Dreadmaw.
+    let _ = runner.state_mut().add_mana_to_pool(
+        P0,
+        ManaUnit::new(ManaType::Colorless, ObjectId(0), false, vec![]),
+    );
+    let activation = runner
+        .activate(jade_monolith, 0)
+        .target_object(wall)
+        .resolve();
+    let WaitingFor::DamageSourceChoice {
+        player, options, ..
+    } = activation.final_waiting_for()
+    else {
+        panic!(
+            "Jade Monolith stops at its source choice, got {:?}",
+            activation.final_waiting_for()
+        );
+    };
+    assert_eq!(*player, P0);
+    assert!(options.contains(&dreadmaw), "the Dreadmaw is offered");
+    runner
+        .act(GameAction::ChooseDamageSource { source: dreadmaw })
+        .expect("the Dreadmaw binds the redirection");
+
+    declare(&mut runner, &[(dreadmaw, AttackTarget::Player(P0))]);
+    let p0_life = runner.life(P0);
+    reach_combat_damage_trigger(&mut runner, &[(wall, dreadmaw)]);
+    assert_eq!(
+        runner.life(P0),
+        p0_life - 6,
+        "reach guard: the redirected share and the trample excess both hit P0"
+    );
+    let legs: Vec<u32> = runner
+        .state()
+        .damage_dealt_this_turn
+        .iter()
+        .filter(|record| {
+            record.is_combat
+                && record.source_id == dreadmaw
+                && record.target == TargetRef::Player(P0)
+        })
+        .map(|record| record.amount)
+        .collect();
+    assert_eq!(
+        legs.len(),
+        2,
+        "reach guard: each leg wrote its own record: {legs:?}"
+    );
+    assert_eq!(legs.iter().sum::<u32>(), 6);
+    let summed = runner.state().stack.iter().any(|entry| {
+        matches!(
+            &entry.kind,
+            StackEntryKind::TriggeredAbility {
+                trigger_event: Some(GameEvent::CombatDamageDealtToPlayer { source_amounts, .. }),
+                ..
+            } if source_amounts.as_slice() == [(dreadmaw, 6)]
+        )
+    });
+    assert!(
+        summed,
+        "reach guard: the batched event carries one summed entry for the Dreadmaw"
+    );
+
+    steal_with_ray_of_command(&mut runner, ray_of_command, dreadmaw);
+    settle(&mut runner);
+
+    assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
+    assert_eq!(poison(&runner, P0), 0, "not the Dreadmaw's new controller");
 }
