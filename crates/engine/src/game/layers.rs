@@ -5085,7 +5085,7 @@ fn quantity_ref_reads_zone(qty: &QuantityRef, zone: Zone) -> bool {
         | QuantityRef::CommanderManaValue { .. }
         | QuantityRef::CountersOn { .. }
         | QuantityRef::PlayerCounter { .. }
-        | QuantityRef::TargetControllerCounter { .. }
+        | QuantityRef::SinglePlayerCounter { .. }
         | QuantityRef::Variable { .. }
         | QuantityRef::Power { .. }
         | QuantityRef::BasePower { .. }
@@ -5422,7 +5422,7 @@ fn quantity_ref_reads_player_state(
         }
         // CR 122.1 + CR 107.14: player counters, energy included, are player state.
         QuantityRef::PlayerCounter { .. }
-        | QuantityRef::TargetControllerCounter { .. }
+        | QuantityRef::SinglePlayerCounter { .. }
         | QuantityRef::EnergyPaidOrLostThisTurn => {
             dimension == LayerInvalidationDimension::PlayerCounters
         }

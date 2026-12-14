@@ -5256,7 +5256,12 @@ fn player_counter_difference_guard(sentence: &str, def: &AbilityDefinition) -> O
         && def.multi_target.is_none()
         && **inner
             == QuantityExpr::Ref {
-                qty: QuantityRef::TargetControllerCounter { kind },
+                qty: QuantityRef::SinglePlayerCounter {
+                    kind,
+                    player: PlayerScope::ParentObjectTarget {
+                        possession: crate::types::ability::PossessionAxis::Controller,
+                    },
+                },
             })
     .then_some(())
 }
@@ -20426,8 +20431,11 @@ mod typed_carrier_tests {
                 };
                 **inner = QuantityExpr::Offset {
                     inner: Box::new(QuantityExpr::Ref {
-                        qty: QuantityRef::TargetControllerCounter {
+                        qty: QuantityRef::SinglePlayerCounter {
                             kind: PlayerCounterKind::Poison,
+                            player: PlayerScope::ParentObjectTarget {
+                                possession: crate::types::ability::PossessionAxis::Controller,
+                            },
                         },
                     }),
                     offset: -9,

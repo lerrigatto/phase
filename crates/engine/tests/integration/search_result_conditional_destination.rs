@@ -2858,8 +2858,11 @@ fn declined_search_refuses_unavailable_nested_scalar_thresholds() {
                 },
             },
             QuantityExpr::Ref {
-                qty: QuantityRef::TargetControllerCounter {
+                qty: QuantityRef::SinglePlayerCounter {
                     kind: PlayerCounterKind::Poison,
+                    player: PlayerScope::ParentObjectTarget {
+                        possession: PossessionAxis::Controller,
+                    },
                 },
             },
             QuantityExpr::Ref {
@@ -3071,8 +3074,11 @@ fn declined_search_owned_threshold_keeps_only_available_object_authority() {
                 scope: ObjectScope::Target,
             },
             1 => QuantityRef::TrackedSetSize,
-            2 => QuantityRef::TargetControllerCounter {
+            2 => QuantityRef::SinglePlayerCounter {
                 kind: PlayerCounterKind::Poison,
+                player: PlayerScope::ParentObjectTarget {
+                    possession: PossessionAxis::Controller,
+                },
             },
             3 => QuantityRef::NameStickerLetterCount {
                 stickers: NameStickerSet::OnObject {
@@ -3278,8 +3284,11 @@ fn declined_search_player_matching_keeps_announced_recipient() {
                             comparator: Comparator::EQ,
                             value: QuantityExpr::Ref {
                                 qty: match parameter {
-                                    2 => QuantityRef::TargetControllerCounter {
+                                    2 => QuantityRef::SinglePlayerCounter {
                                         kind: PlayerCounterKind::Poison,
+                                        player: PlayerScope::ParentObjectTarget {
+                                            possession: PossessionAxis::Controller,
+                                        },
                                     },
                                     3 => QuantityRef::HandSize {
                                         player: PlayerScope::Target,
@@ -3913,8 +3922,11 @@ fn declined_search_inherited_player_scalar_uses_each_runtime_entry() {
                             possession: PossessionAxis::Controller,
                         },
                     },
-                    2 => QuantityRef::TargetControllerCounter {
+                    2 => QuantityRef::SinglePlayerCounter {
                         kind: PlayerCounterKind::Poison,
+                        player: PlayerScope::ParentObjectTarget {
+                            possession: PossessionAxis::Controller,
+                        },
                     },
                     _ => unreachable!(),
                 };
