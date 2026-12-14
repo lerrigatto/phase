@@ -3253,8 +3253,10 @@ pub(crate) fn event_referent_controller(state: &GameState, event: &GameEvent) ->
 /// player controlling every source in the batch — the player who declared the
 /// attackers ("the attacking player"), or the controller of the creatures that
 /// dealt one simultaneous combat damage event ("that opponent"). Mixed or
-/// empty batches have none. Single-source events return `None` here and keep
-/// their existing path in `event_referent_controller`.
+/// empty batches have none. A single-attacker `AttackersDeclared` returns
+/// `None` here and keeps the single-source path in `event_referent_controller`;
+/// a `CombatDamageDealtToPlayer` of any size is answered here, since that path
+/// has no arm for it.
 fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Option<PlayerId> {
     let controllers: Vec<Option<PlayerId>> = match event {
         // CR 508.3d: every attacker is read at declaration time.
@@ -3273,16 +3275,7 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
             ..
         } => source_amounts
             .iter()
-            .map(|&(id, _)| {
-                // CR 608.2h: a source that has left uses last-known information.
-                crate::game::trigger_matchers::combat_source_incarnation(source_incarnations, id)
-                    .and_then(|incarnation| {
-                        crate::game::ability_utils::incarnation_controller(state, id, incarnation)
-                    })
-                    .or_else(|| {
-                        crate::game::ability_utils::last_known_permanent_controller(state, id)
-                    })
-            })
+            .map(|&(id, _)| combat_damage_source_controller(state, source_incarnations, id))
             .collect(),
         // Every other event names at most a single source; the existing
         // single-source path in `event_referent_controller` handles it.
@@ -3299,6 +3292,40 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
             !matches!(event, GameEvent::AttackersDeclared { .. })
                 || extract_player_from_event(event, state) == Some(player)
         })
+}
+
+/// CR 510.1a + CR 506.4: the controller of a combat damage source as of the
+/// damage event. Only an attacking creature deals combat damage to a player,
+/// and a control change removes a creature from combat, so the source's
+/// controller is the one recorded when that incarnation was declared as an
+/// attacker; a later control change does not move "that opponent". A source
+/// with no declaration record (put onto the battlefield attacking, or a legacy
+/// event without incarnations) falls back to the incarnation read, else its
+/// last-known information (CR 608.2h).
+fn combat_damage_source_controller(
+    state: &GameState,
+    source_incarnations: &[crate::types::identifiers::ObjectIncarnationRef],
+    source_id: ObjectId,
+) -> Option<PlayerId> {
+    let incarnation =
+        crate::game::trigger_matchers::combat_source_incarnation(source_incarnations, source_id);
+    incarnation
+        .and_then(|incarnation| {
+            state
+                .attacker_declarations_this_turn
+                .iter()
+                .rev()
+                .find(|record| {
+                    record.object_id == source_id && record.incarnation == Some(incarnation)
+                })
+                .map(|record| record.lki.controller)
+        })
+        .or_else(|| {
+            incarnation.and_then(|incarnation| {
+                crate::game::ability_utils::incarnation_controller(state, source_id, incarnation)
+            })
+        })
+        .or_else(|| crate::game::ability_utils::last_known_permanent_controller(state, source_id))
 }
 
 /// CR 509.1 + CR 603.2c: return the exact blocker referent when a narrowed

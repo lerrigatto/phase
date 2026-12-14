@@ -23,6 +23,7 @@ use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::actions::GameAction;
 use engine::types::game_state::WaitingFor;
 use engine::types::identifiers::ObjectId;
+use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
 use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 
@@ -34,6 +35,10 @@ more players being attacked are poisoned, the attacking player draws a card.";
 
 const JACE_BELEREN_ORACLE: &str = "[+2]: Each player draws a card.\n[\u{2212}1]: Target player \
 draws a card.\n[\u{2212}10]: Target player mills twenty cards.";
+
+const RAY_OF_COMMAND_ORACLE: &str = "Untap target creature an opponent controls and gain control \
+of it until end of turn. That creature gains haste until end of turn. When you lose control of the \
+creature, tap it.";
 
 /// A `player_count`-player game at P0's precombat main with Norn's Decree on
 /// `decree_controller`'s battlefield, a library for every player, and
@@ -326,4 +331,148 @@ fn norns_decree_combat_damage_poisons_the_attacking_opponent_once() {
     assert_eq!(poison(&runner, P1), 1, "the damage sources' controller");
     assert_eq!(poison(&runner, P0), 0, "never the damaged player");
     assert_eq!(poison(&runner, P2), 0, "never an uninvolved player");
+}
+
+/// Drive combat with no blocks until the combat damage trigger is on the stack
+/// in the combat damage step.
+fn reach_combat_damage_trigger(runner: &mut GameRunner) {
+    for _ in 0..60 {
+        if runner.state().phase == Phase::CombatDamage && !runner.state().stack.is_empty() {
+            return;
+        }
+        match runner.state().waiting_for.clone() {
+            WaitingFor::DeclareBlockers { .. } => {
+                runner
+                    .act(GameAction::DeclareBlockers {
+                        assignments: vec![],
+                    })
+                    .expect("no blocks");
+            }
+            _ => {
+                runner
+                    .act(GameAction::PassPriority)
+                    .expect("pass priority to combat damage");
+            }
+        }
+    }
+    panic!(
+        "the combat damage trigger never reached the stack: {:?}",
+        runner.state().waiting_for
+    );
+}
+
+/// With the combat damage trigger on the stack, P0 casts the real Ray of
+/// Command on `stolen` and lets it resolve, leaving the trigger on the stack.
+fn steal_with_ray_of_command(runner: &mut GameRunner, ray_of_command: ObjectId, stolen: ObjectId) {
+    while matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P1) {
+        runner.act(GameAction::PassPriority).expect("P1 passes");
+    }
+    assert!(
+        matches!(runner.state().waiting_for, WaitingFor::Priority { player } if player == P0),
+        "P0 holds priority with the trigger on the stack: {:?}",
+        runner.state().waiting_for
+    );
+    let mana = [(ManaType::Blue, 1), (ManaType::Colorless, 3)];
+    for (ty, count) in mana {
+        for _ in 0..count {
+            let _ = runner
+                .state_mut()
+                .add_mana_to_pool(P0, ManaUnit::new(ty, ObjectId(0), false, vec![]));
+        }
+    }
+    let stack_before = runner.state().stack.len();
+    runner
+        .cast(ray_of_command)
+        .target_objects(&[stolen])
+        .commit();
+    assert_eq!(
+        runner.state().stack.len(),
+        stack_before + 1,
+        "Ray of Command is on the stack above the trigger"
+    );
+    runner.act(GameAction::PassPriority).expect("P0 passes");
+    runner.act(GameAction::PassPriority).expect("P1 passes");
+    assert_eq!(
+        runner.state().objects[&stolen].controller,
+        P0,
+        "reach guard: Ray of Command took control of the attacker"
+    );
+    assert_eq!(
+        runner.stack_names(),
+        vec!["Norn's Decree".to_string()],
+        "reach guard: the combat damage trigger is still waiting"
+    );
+}
+
+/// A two-player game with the Decree on P0's side, P1's `attacker_count`
+/// Bears attacking P0, and the real Ray of Command in P0's hand.
+fn build_steal_after_damage(attacker_count: usize) -> (GameRunner, Vec<ObjectId>, ObjectId) {
+    let (mut scenario, attackers) = build(2, P0, attacker_count);
+    let ray_of_command = scenario
+        .add_spell_to_hand_from_oracle(P0, "Ray of Command", true, RAY_OF_COMMAND_ORACLE)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Blue],
+            generic: 3,
+        })
+        .id();
+    let mut runner = scenario.build();
+    let attacks: Vec<_> = attackers
+        .iter()
+        .map(|&id| (id, AttackTarget::Player(P0)))
+        .collect();
+    declare(&mut runner, &attacks);
+    (runner, attackers, ray_of_command)
+}
+
+/// R10: "that opponent" is fixed by the damage event (CR 603.2c). P1's Bear
+/// deals combat damage to P0; with the trigger on the stack P0 takes the Bear
+/// with Ray of Command. The Bear dealt the damage as P1's attacker (a control
+/// change removes it from combat, CR 506.4), so P1 still gets the poison
+/// counter and P0 gets none.
+#[test]
+fn norns_decree_stolen_attacker_still_poisons_the_attacking_opponent() {
+    let (mut runner, attackers, ray_of_command) = build_steal_after_damage(1);
+    let p0_life = runner.life(P0);
+    reach_combat_damage_trigger(&mut runner);
+    assert_eq!(
+        runner.life(P0),
+        p0_life - 2,
+        "reach guard: the Bear dealt combat damage to P0"
+    );
+
+    steal_with_ray_of_command(&mut runner, ray_of_command, attackers[0]);
+    settle(&mut runner);
+
+    assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
+    assert_eq!(poison(&runner, P0), 0, "not the creature's new controller");
+}
+
+/// R10 (two attackers): one of the two Bears that dealt the batched combat
+/// damage is stolen before the trigger resolves. Both sources were P1's when
+/// they dealt the damage, so P1 still gets exactly one poison counter.
+#[test]
+fn norns_decree_one_stolen_attacker_of_two_still_poisons_the_attacking_opponent() {
+    let (mut runner, attackers, ray_of_command) = build_steal_after_damage(2);
+    let p0_life = runner.life(P0);
+    reach_combat_damage_trigger(&mut runner);
+    assert_eq!(
+        runner.life(P0),
+        p0_life - 4,
+        "reach guard: both Bears dealt combat damage to P0"
+    );
+
+    steal_with_ray_of_command(&mut runner, ray_of_command, attackers[0]);
+    assert_eq!(
+        runner.state().objects[&attackers[1]].controller,
+        P1,
+        "reach guard: the other Bear stays with P1"
+    );
+    settle(&mut runner);
+
+    assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
+    assert_eq!(
+        poison(&runner, P0),
+        0,
+        "not the stolen Bear's new controller"
+    );
 }

@@ -12573,7 +12573,8 @@ fn extract_quantity_features(qty: &QuantityExpr, features: &mut HashMap<String, 
 /// Record the support of every per-candidate `PlayerAttribute` attr under a
 /// `PlayerCount` population, descending through the `AllOf` / `AnyOf` member
 /// combinators (Norn's Decree: `AllOf[BeingAttacked, PlayerAttribute{poison}]`)
-/// so a nested attr the per-candidate reader fails closed on stays visible.
+/// and the `AllExcept` exclusion, so a nested attr the per-candidate reader
+/// fails closed on stays visible.
 /// Other player filters carry no per-candidate attr.
 fn record_player_count_attr_support(
     filter: &PlayerFilter,
@@ -12590,7 +12591,38 @@ fn record_player_count_attr_support(
                 record_player_count_attr_support(member, features);
             }
         }
-        _ => {}
+        PlayerFilter::AllExcept { exclude, .. } => {
+            record_player_count_attr_support(exclude, features);
+        }
+        PlayerFilter::Controller
+        | PlayerFilter::Opponent
+        | PlayerFilter::DefendingPlayer
+        | PlayerFilter::OpponentLostLife
+        | PlayerFilter::OpponentGainedLife
+        | PlayerFilter::HasLostTheGame
+        | PlayerFilter::OpponentDealtDamage { .. }
+        | PlayerFilter::OpponentAttacked { .. }
+        | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
+        | PlayerFilter::All
+        | PlayerFilter::HighestSpeed
+        | PlayerFilter::ZoneChangedThisWay
+        | PlayerFilter::PerformedActionThisWay { .. }
+        | PlayerFilter::OwnersOfCardsExiledBySource
+        | PlayerFilter::TriggeringPlayer
+        | PlayerFilter::TriggeringSourceController
+        | PlayerFilter::OpponentOtherThanTriggering
+        | PlayerFilter::OpponentOfTriggeringPlayer
+        | PlayerFilter::OpponentOfTriggeringPlayerNotAttacked
+        | PlayerFilter::VotedFor { .. }
+        | PlayerFilter::ParentObjectTargetController
+        | PlayerFilter::ControlsCount { .. }
+        | PlayerFilter::ChosenPlayer { .. }
+        | PlayerFilter::ParentObjectTargetOwner
+        | PlayerFilter::GrantingObjectCaster
+        | PlayerFilter::TargetPlayer
+        | PlayerFilter::DeclaredPlayers { .. }
+        | PlayerFilter::TrackedSetPossessor { .. } => {}
     }
 }
 
@@ -32039,7 +32071,14 @@ mod cycling_quantity_coverage_tests {
         );
         assert_eq!(
             feature(PlayerFilter::AnyOf {
-                filters: vec![poison, cycled],
+                filters: vec![poison, cycled.clone()],
+            }),
+            FeatureSupport::Unhandled
+        );
+        assert_eq!(
+            feature(PlayerFilter::AllExcept {
+                exclude: Box::new(cycled),
+                relation: PlayerRelation::All,
             }),
             FeatureSupport::Unhandled
         );
