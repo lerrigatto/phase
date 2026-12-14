@@ -6213,7 +6213,7 @@ mod tests {
         let ogre = add_second_p1_creature(&mut state);
         let event = attackers_declared_by(&[goblin, ogre]);
         assert_eq!(event_referent_controller(&state, &event), Some(PlayerId(1)));
-        // F5 agreement: the batch answer equals the event's triggering player.
+        // CR 508.3d: the batch answer equals the event's triggering player (`extract_player_from_event`).
         assert_eq!(
             shared_event_source_controller(&state, &event),
             extract_player_from_event(&event, &state)

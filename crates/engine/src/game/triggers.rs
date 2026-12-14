@@ -30039,7 +30039,7 @@ pub mod tests {
         .collect()
     }
 
-    /// V3: CR 603.2c: only a batched controller-batched damage trigger whose
+    /// CR 603.2c: only a batched controller-batched damage trigger whose
     /// source filter is scoped to "an opponent" splits per source controller.
     #[test]
     fn damage_fires_per_source_controller_requires_an_opponent_scoped_batched_source() {
@@ -30085,7 +30085,7 @@ pub mod tests {
         }
     }
 
-    /// V4 (a): CR 603.2c + CR 102.3 + CR 805.10a: in Two-Headed Giant one
+    /// CR 603.2c + CR 102.3 + CR 805.10a: in Two-Headed Giant one
     /// aggregate combat damage event to P0 from P2's and P3's creatures is two
     /// occurrences, each narrowed to one controller's sources and total.
     #[test]
@@ -30134,7 +30134,7 @@ pub mod tests {
         );
     }
 
-    /// V4 (b): a whole-batch opponent-scoped trigger (Nelly Borca's shape: "one
+    /// A whole-batch opponent-scoped trigger (Nelly Borca's shape: "one
     /// or more creatures an opponent controls deal combat damage to one or more
     /// of your opponents") keys by source controller across recipients: P2's
     /// group holds both of its narrowed events, P3's holds its own.
@@ -30202,7 +30202,7 @@ pub mod tests {
         );
     }
 
-    /// V4 (d): a noncombat `DamageDealt` member is a single-source event. It is
+    /// A noncombat `DamageDealt` member is a single-source event. It is
     /// not split; it is keyed by its referent controller, so two of P2's hits
     /// share one occurrence and P3's hit is its own.
     #[test]

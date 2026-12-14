@@ -2363,6 +2363,9 @@ pub(super) fn matching_damage_done_once_by_controller_event(
     }
 }
 
+/// Per-controller buckets of `(source, amount)` pairs, in first-seen order.
+type SourceAmountsByController = Vec<(Option<PlayerId>, Vec<(ObjectId, u32)>)>;
+
 /// CR 603.2c + CR 102.3: "one or more <sources> an opponent controls" makes one
 /// occurrence per opponent (Coveted Jewel ruling: "triggers for each of them").
 /// Splits a controller-batched damage event into one event per source
@@ -2386,7 +2389,7 @@ pub(super) fn split_damage_event_by_source_controller(
         let controller = super::targeting::event_referent_controller(state, &event);
         return vec![(controller, event)];
     };
-    let mut buckets: Vec<(Option<PlayerId>, Vec<(ObjectId, u32)>)> = Vec::new();
+    let mut buckets: SourceAmountsByController = Vec::new();
     for &(source_id, amount) in source_amounts {
         let controller = super::targeting::combat_damage_source_controller(
             state,
