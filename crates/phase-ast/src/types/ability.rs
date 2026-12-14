@@ -17370,7 +17370,7 @@ pub enum PlayerFilter {
     GrantingObjectCaster,
     /// CR 102.1 + CR 608.2c: the union of `filters`. A player is in the set iff
     /// some member names it, by that member's own semantics. The dual of
-    /// `AllExcept`. Resolved by the ability-aware
+    /// `AllOf` (intersection); `AllExcept` is the difference. Resolved by the ability-aware
     /// `speed_effects::players_for_filter` (each member resolved there,
     /// deduplicated by player id); the player_scope driver routes it there
     /// explicitly and re-imposes APNAP order (CR 101.4), so member order carries
