@@ -1954,6 +1954,26 @@ fn condition_introduces_target_player(cond_lower: &str) -> bool {
 
 fn condition_introduces_damage_source_controller_player(cond_lower: &str) -> bool {
     let input = cond_lower.trim_start();
+    // CR 120.1 + CR 510.2 + CR 603.2c: "one or more creatures an opponent
+    // controls deal combat damage to you" is one batched event; "that
+    // opponent" is the controller of the sources that dealt the damage. The
+    // batched head requires "one or more … deal" and the singular path below
+    // requires "deals ", so the two are disjoint.
+    if let Ok((_, head)) = all_consuming(preceded(
+        alt((tag("whenever "), tag("when "))),
+        parse_batched_damage_head,
+    ))
+    .parse(input)
+    {
+        return matches!(
+            &head.source,
+            TargetFilter::Typed(t) if t.controller == Some(ControllerRef::Opponent)
+        ) && head.source_remainder.trim().is_empty()
+            && matches!(
+                head.recipient,
+                BatchedDamageRecipient::Other(TargetFilter::Controller, _)
+            );
+    }
     let input = alt((
         value((), tag::<_, _, OracleError<'_>>("whenever ")),
         value((), tag("when ")),

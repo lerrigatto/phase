@@ -920,6 +920,17 @@ pub(crate) fn candidate_player_scalar_with_state(
     controller: crate::types::player::PlayerId,
     attr: &QuantityRef,
 ) -> Option<i32> {
+    // CR 810.10a + CR 810.10d: under shared poison a player's poison count is
+    // the team's (off-team it is the candidate's own count).
+    if let QuantityRef::PlayerCounter {
+        kind: crate::types::player::PlayerCounterKind::Poison,
+        ..
+    } = attr
+    {
+        return Some(crate::game::arithmetic::u32_to_i32_saturating(
+            crate::game::players::team_poison_total(state, candidate.id),
+        ));
+    }
     if let Some(value) = candidate_player_scalar(candidate, attr) {
         return Some(value);
     }
@@ -42678,6 +42689,51 @@ mod tests {
                 &QuantityRef::TrackedSetSize
             ),
             None
+        );
+    }
+
+    /// CR 810.10a + CR 810.10d: in Two-Headed Giant a player's poison count is
+    /// the team's, so a teammate of a poisoned player reads as poisoned. Off a
+    /// team format the candidate reads only its own counters.
+    #[test]
+    fn candidate_poison_counter_reads_the_team_total_under_shared_poison() {
+        let attr = QuantityRef::PlayerCounter {
+            kind: crate::types::player::PlayerCounterKind::Poison,
+            scope: crate::types::ability::CountScope::ScopedPlayer,
+        };
+        let mut team_state = crate::types::game_state::GameState::new(
+            crate::types::format::FormatConfig::two_headed_giant(),
+            4,
+            42,
+        );
+        let poisoned = team_state.players[0].id;
+        let teammate = crate::game::topology::team_members(&team_state, poisoned)
+            .into_iter()
+            .find(|&member| member != poisoned)
+            .expect("a Two-Headed Giant seat has a teammate");
+        team_state.players[0].poison_counters = 1;
+        let teammate_seat = team_state
+            .players
+            .iter()
+            .find(|player| player.id == teammate)
+            .expect("teammate seat");
+        assert_eq!(teammate_seat.poison_counters, 0);
+        assert_eq!(
+            candidate_player_scalar_with_state(&team_state, teammate_seat, poisoned, &attr),
+            Some(1),
+            "the teammate reads the team's poison count"
+        );
+
+        let mut solo_state = crate::types::game_state::GameState::new_two_player(42);
+        solo_state.players[0].poison_counters = 1;
+        assert_eq!(
+            candidate_player_scalar_with_state(&solo_state, &solo_state.players[1], P0, &attr),
+            Some(0),
+            "off a team format the opponent reads only its own counters"
+        );
+        assert_eq!(
+            candidate_player_scalar_with_state(&solo_state, &solo_state.players[0], P0, &attr),
+            Some(1)
         );
     }
 

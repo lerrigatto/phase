@@ -12546,15 +12546,8 @@ fn extract_quantity_features(qty: &QuantityExpr, features: &mut HashMap<String, 
             // the same `PlayerCount` key (`record_feature` merges, `Unhandled` winning),
             // so an attr the per-candidate reader fails closed on cannot be advertised
             // as supported. No new published feature key.
-            if let QuantityRef::PlayerCount {
-                filter: PlayerFilter::PlayerAttribute { attr, .. },
-            } = qref
-            {
-                record_feature(
-                    features,
-                    ResolverFeatureFamily::QuantityRef.key("PlayerCount"),
-                    window_attr_support(attr),
-                );
+            if let QuantityRef::PlayerCount { filter } = qref {
+                record_player_count_attr_support(filter, features);
             }
         }
         QuantityExpr::Offset { inner, .. }
@@ -12574,6 +12567,30 @@ fn extract_quantity_features(qty: &QuantityExpr, features: &mut HashMap<String, 
             extract_quantity_features(left, features);
             extract_quantity_features(right, features);
         }
+    }
+}
+
+/// Record the support of every per-candidate `PlayerAttribute` attr under a
+/// `PlayerCount` population, descending through the `AllOf` / `AnyOf` member
+/// combinators (Norn's Decree: `AllOf[BeingAttacked, PlayerAttribute{poison}]`)
+/// so a nested attr the per-candidate reader fails closed on stays visible.
+/// Other player filters carry no per-candidate attr.
+fn record_player_count_attr_support(
+    filter: &PlayerFilter,
+    features: &mut HashMap<String, FeatureSupport>,
+) {
+    match filter {
+        PlayerFilter::PlayerAttribute { attr, .. } => record_feature(
+            features,
+            ResolverFeatureFamily::QuantityRef.key("PlayerCount"),
+            window_attr_support(attr),
+        ),
+        PlayerFilter::AllOf { filters } | PlayerFilter::AnyOf { filters } => {
+            for member in filters {
+                record_player_count_attr_support(member, features);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -31971,6 +31988,61 @@ mod cycling_quantity_coverage_tests {
                 assert_eq!(feature(outer, "PlayerCount"), FeatureSupport::Unhandled);
             }
         }
+    }
+
+    /// The per-candidate attr nested under a `PlayerCount` population is found
+    /// through `AllOf` / `AnyOf` members: Norn's Decree's poison attr records
+    /// Handled, while an attr the per-candidate reader fails closed on
+    /// (`CardsCycled`) records Unhandled even when it sits inside the
+    /// intersection or union.
+    #[test]
+    fn player_count_attr_support_descends_through_member_combinators() {
+        use crate::types::ability::PlayerRelation;
+        use crate::types::player::PlayerCounterKind;
+
+        let feature = |filter| {
+            let mut features = HashMap::new();
+            extract_quantity_features(
+                &QuantityExpr::Ref {
+                    qty: QuantityRef::PlayerCount { filter },
+                },
+                &mut features,
+            );
+            features[&ResolverFeatureFamily::QuantityRef.key("PlayerCount")]
+        };
+        let attribute = |attr| PlayerFilter::PlayerAttribute {
+            relation: PlayerRelation::All,
+            attr: Box::new(attr),
+            comparator: Comparator::GE,
+            value: Box::new(QuantityExpr::Fixed { value: 1 }),
+        };
+        let poison = attribute(QuantityRef::PlayerCounter {
+            kind: PlayerCounterKind::Poison,
+            scope: CountScope::ScopedPlayer,
+        });
+        let cycled = attribute(QuantityRef::CardsCycled {
+            scope: CountScope::ScopedPlayer,
+            window: CyclingHistoryWindow::ThisTurn,
+            name: None,
+        });
+        assert_eq!(
+            feature(PlayerFilter::AllOf {
+                filters: vec![PlayerFilter::BeingAttacked, poison.clone()],
+            }),
+            FeatureSupport::Handled
+        );
+        assert_eq!(
+            feature(PlayerFilter::AllOf {
+                filters: vec![PlayerFilter::BeingAttacked, cycled.clone()],
+            }),
+            FeatureSupport::Unhandled
+        );
+        assert_eq!(
+            feature(PlayerFilter::AnyOf {
+                filters: vec![poison, cycled],
+            }),
+            FeatureSupport::Unhandled
+        );
     }
 }
 

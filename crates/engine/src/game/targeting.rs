@@ -2,8 +2,8 @@ use crate::game::game_object::{ObjectIdentityBindingExt, ObjectIncarnationRefExt
 use crate::game::keywords::ProtectionSourceRef;
 use crate::types::ability::AttackRelationReading;
 use crate::types::ability::{
-    ChosenGroupId, ControllerRef, FilterProp, ResolvedAbility, TargetChoiceTiming, TargetFilter,
-    TargetRef, TypeFilter, TypedFilter,
+    ChosenGroupId, ChosenTargetSlots, ControllerRef, FilterProp, ResolvedAbility,
+    TargetChoiceTiming, TargetFilter, TargetReadOrigin, TargetRef, TypeFilter, TypedFilter,
 };
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
@@ -3215,6 +3215,9 @@ pub(crate) fn event_referent_controller(state: &GameState, event: &GameEvent) ->
             }
         });
     }
+    if let Some(player) = shared_event_source_controller(state, event) {
+        return Some(player);
+    }
     let id = extract_source_from_event(event)?;
     // CR 400.7 + CR 509.3a: a narrowed block firing carries the blocker
     // incarnation alongside its object id. Resolve only that exact object, so
@@ -3244,6 +3247,58 @@ pub(crate) fn event_referent_controller(state: &GameState, event: &GameEvent) ->
             .or_else(|| crate::game::ability_utils::last_known_permanent_controller(state, id));
     }
     crate::game::ability_utils::last_known_permanent_controller(state, id)
+}
+
+/// CR 508.3d / CR 510.2: a batched event's referent controller is the one
+/// player controlling every source in the batch — the player who declared the
+/// attackers ("the attacking player"), or the controller of the creatures that
+/// dealt one simultaneous combat damage event ("that opponent"). Mixed or
+/// empty batches have none. Single-source events return `None` here and keep
+/// their existing path in `event_referent_controller`.
+fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Option<PlayerId> {
+    let controllers: Vec<Option<PlayerId>> = match event {
+        // CR 508.3d: every attacker is read at declaration time.
+        GameEvent::AttackersDeclared {
+            attacker_ids,
+            declaration_records,
+            ..
+        } if attacker_ids.len() > 1 => attacker_ids
+            .iter()
+            .map(|&id| attack_declaration_controller(state, declaration_records, id))
+            .collect(),
+        // CR 120.1 + CR 510.2: one combat damage event per player per step.
+        GameEvent::CombatDamageDealtToPlayer {
+            source_amounts,
+            source_incarnations,
+            ..
+        } => source_amounts
+            .iter()
+            .map(|&(id, _)| {
+                // CR 608.2h: a source that has left uses last-known information.
+                crate::game::trigger_matchers::combat_source_incarnation(source_incarnations, id)
+                    .and_then(|incarnation| {
+                        crate::game::ability_utils::incarnation_controller(state, id, incarnation)
+                    })
+                    .or_else(|| {
+                        crate::game::ability_utils::last_known_permanent_controller(state, id)
+                    })
+            })
+            .collect(),
+        // Every other event names at most a single source; the existing
+        // single-source path in `event_referent_controller` handles it.
+        _ => return None,
+    };
+    let first = (*controllers.first()?)?;
+    controllers
+        .iter()
+        .all(|controller| *controller == Some(first))
+        .then_some(first)
+        // CR 508.3d: the shared declaration controller must agree with the
+        // event's triggering player (consistency guard, F5).
+        .filter(|&player| {
+            !matches!(event, GameEvent::AttackersDeclared { .. })
+                || extract_player_from_event(event, state) == Some(player)
+        })
 }
 
 /// CR 509.1 + CR 603.2c: return the exact blocker referent when a narrowed
@@ -3833,6 +3888,24 @@ pub(crate) fn blocked_attacker_from_event(
     attackers.all(|attacker| attacker == first).then_some(first)
 }
 
+/// CR 115.6 + CR 608.2c: this node's own announcement allowed zero targets
+/// ("up to N") and its target record (stamped at announcement and stack push,
+/// CR 601.2c + CR 603.3d) holds no chosen target, so there is no target-derived
+/// player and the triggering event cannot supply one. Only an ordinary
+/// non-modal trigger is still `Unrecorded` while its targets are collected, so
+/// its announcement-time reads (Jace's Capenna's event-relative
+/// `target_chooser`) are unaffected. Spells, activations, reflexive and delayed
+/// triggers, modal triggers and cast copies are already `Recorded([])` then; an
+/// announcement-time read on such an optional node would also see `None`.
+fn declined_own_optional_announcement(ability: &ResolvedAbility) -> bool {
+    ability.target_reads == TargetReadOrigin::OwnAnnouncement
+        && ability.targeting_is_optional()
+        && matches!(
+            &ability.chosen_target_slots,
+            ChosenTargetSlots::Recorded(slots) if slots.is_empty()
+        )
+}
+
 /// Resolve a player reference carried in an effect target slot.
 ///
 /// `TargetFilter::ParentTargetController` first consults the resolving
@@ -3961,6 +4034,11 @@ pub fn resolve_effect_player_ref(
             }),
         TargetFilter::ParentTargetController => {
             crate::game::ability_utils::parent_target_controller(ability, state).or_else(|| {
+                // CR 115.6 + CR 608.2c: a declined optional announcement names
+                // no player; the triggering event cannot supply one.
+                if declined_own_optional_announcement(ability) {
+                    return None;
+                }
                 resolve_event_context_target(state, filter, ability.source_id).and_then(|target| {
                     match target {
                         TargetRef::Player(player) => Some(player),
@@ -3995,6 +4073,11 @@ pub fn resolve_effect_player_ref(
         // source's AttachedTo host for Aura phase triggers).
         TargetFilter::ParentTargetOwner => {
             crate::game::ability_utils::parent_target_owner(ability, state).or_else(|| {
+                // CR 115.6 + CR 608.2c: a declined optional announcement names
+                // no player; the triggering event cannot supply one.
+                if declined_own_optional_announcement(ability) {
+                    return None;
+                }
                 resolve_event_context_target(state, filter, ability.source_id).and_then(|target| {
                     match target {
                         TargetRef::Player(player) => Some(player),
@@ -5999,6 +6082,192 @@ mod tests {
             Some(PlayerId(1)),
             "a spell no longer live or recorded: the recorded controller"
         );
+    }
+
+    /// Adds a second creature controlled by P1 to `setup_with_creatures`'s
+    /// fixture, giving two same-controller sources for batched events.
+    fn add_second_p1_creature(state: &mut GameState) -> ObjectId {
+        let id = create_object(
+            state,
+            CardId(3),
+            PlayerId(1),
+            "Ogre".to_string(),
+            Zone::Battlefield,
+        );
+        state
+            .objects
+            .get_mut(&id)
+            .unwrap()
+            .card_types
+            .core_types
+            .push(CoreType::Creature);
+        id
+    }
+
+    fn attackers_declared_by(attackers: &[ObjectId]) -> GameEvent {
+        use crate::game::combat::AttackTarget;
+        GameEvent::AttackersDeclared {
+            attacker_ids: attackers.to_vec(),
+            defending_player: PlayerId(0),
+            attacks: attackers
+                .iter()
+                .map(|&id| (id, AttackTarget::Player(PlayerId(0))))
+                .collect(),
+            declaration_records: Vec::new(),
+        }
+    }
+
+    fn combat_damage_from(state: &GameState, sources: &[ObjectId]) -> GameEvent {
+        GameEvent::CombatDamageDealtToPlayer {
+            player_id: PlayerId(0),
+            source_amounts: sources.iter().map(|&id| (id, 2)).collect(),
+            total_damage: 2 * u32::try_from(sources.len()).unwrap(),
+            source_incarnations: sources
+                .iter()
+                .map(|&id| {
+                    crate::types::identifiers::ObjectIncarnationRef::of(
+                        id,
+                        state.objects[&id].incarnation,
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// CR 508.3d: "the attacking player" of a multi-attacker declaration is
+    /// the one player controlling every attacker. Before the batch helper a
+    /// multi-attacker event had no single source and named no player.
+    #[test]
+    fn event_referent_controller_names_the_shared_attacking_player() {
+        let (mut state, _bear, goblin) = setup_with_creatures();
+        let ogre = add_second_p1_creature(&mut state);
+        let event = attackers_declared_by(&[goblin, ogre]);
+        assert_eq!(event_referent_controller(&state, &event), Some(PlayerId(1)));
+        // F5 agreement: the batch answer equals the event's triggering player.
+        assert_eq!(
+            shared_event_source_controller(&state, &event),
+            extract_player_from_event(&event, &state)
+        );
+        // A single-attacker declaration keeps the single-source path.
+        assert_eq!(
+            shared_event_source_controller(&state, &attackers_declared_by(&[goblin])),
+            None
+        );
+        assert_eq!(
+            event_referent_controller(&state, &attackers_declared_by(&[goblin])),
+            Some(PlayerId(1))
+        );
+    }
+
+    /// CR 120.1 + CR 510.2 + CR 608.2h: a batched combat damage event names
+    /// the controller of every creature that dealt it, using last-known
+    /// information for a source that has since left the battlefield.
+    #[test]
+    fn event_referent_controller_names_the_shared_combat_damage_controller() {
+        let (mut state, _bear, goblin) = setup_with_creatures();
+        let ogre = add_second_p1_creature(&mut state);
+        let event = combat_damage_from(&state, &[goblin, ogre]);
+        assert_eq!(event_referent_controller(&state, &event), Some(PlayerId(1)));
+        let mut events = Vec::new();
+        crate::game::zones::move_to_zone(&mut state, ogre, Zone::Graveyard, &mut events);
+        assert_ne!(state.objects[&ogre].zone, Zone::Battlefield);
+        assert_eq!(
+            event_referent_controller(&state, &event),
+            Some(PlayerId(1)),
+            "a departed source answers with its last-known controller"
+        );
+    }
+
+    /// CR 603.2c: a batch whose sources have different controllers, or no
+    /// sources at all, names no single controller — never the first source's.
+    #[test]
+    fn event_referent_controller_mixed_or_empty_batch_names_no_player() {
+        let (mut state, bear, goblin) = setup_with_creatures();
+        let ogre = add_second_p1_creature(&mut state);
+        assert_eq!(
+            event_referent_controller(&state, &combat_damage_from(&state, &[goblin, bear])),
+            None,
+            "mixed P1/P0 damage sources"
+        );
+        assert_eq!(
+            event_referent_controller(&state, &combat_damage_from(&state, &[])),
+            None,
+            "empty damage batch"
+        );
+        assert_eq!(
+            event_referent_controller(&state, &attackers_declared_by(&[goblin, bear, ogre])),
+            None,
+            "mixed attackers"
+        );
+    }
+
+    // Real cards: Jace's Capenna ("Whenever an Angel dies, its controller
+    // chooses up to one target noncreature permanent. Destroy it.") and Craig
+    // Boone, Novac Guard ("... deals damage ... to up to one target creature
+    // unless that creature's controller has Craig Boone deal that much damage
+    // to them.") are the two optional-target nodes that read
+    // `ParentTargetController`; this exercises the shared guard predicate
+    // across its input range with the Capenna event shape (a P1 creature died).
+    /// CR 115.6 + CR 608.2c: a node whose own optional announcement recorded
+    /// no target names no target-derived player; the dying creature's event
+    /// cannot substitute one. An unrecorded (still-announcing) node, a
+    /// non-optional node and a node with a chosen target are unaffected.
+    #[test]
+    fn declined_optional_announcement_does_not_fall_back_to_the_event_referent() {
+        use crate::types::ability::MultiTargetSpec;
+        let (mut state, bear, goblin) = setup_with_creatures();
+        let mut events = Vec::new();
+        crate::game::zones::move_to_zone(&mut state, goblin, Zone::Graveyard, &mut events);
+        let died = events
+            .into_iter()
+            .find(|event| matches!(event, GameEvent::ZoneChanged { object_id, .. } if *object_id == goblin))
+            .expect("the fixture must emit the death");
+        state.current_trigger_event = Some(died);
+
+        let optional = |slots: ChosenTargetSlots, targets: Vec<TargetRef>| {
+            let mut ability = make_resolved_with_targets(targets, bear);
+            ability.multi_target = Some(MultiTargetSpec::fixed(0, 1));
+            ability.chosen_target_slots = slots;
+            ability
+        };
+        let controller = TargetFilter::ParentTargetController;
+        let owner = TargetFilter::ParentTargetOwner;
+
+        // (a) Unrecorded: still announcing; the event referent answers.
+        let unrecorded = optional(ChosenTargetSlots::Unrecorded, vec![]);
+        assert_eq!(
+            resolve_effect_player_ref(&state, &unrecorded, &controller),
+            Some(PlayerId(1))
+        );
+        assert_eq!(
+            resolve_effect_player_ref(&state, &unrecorded, &owner),
+            Some(PlayerId(1))
+        );
+        // (b) Declined: no player.
+        let declined = optional(ChosenTargetSlots::Recorded(vec![]), vec![]);
+        assert_eq!(
+            resolve_effect_player_ref(&state, &declined, &controller),
+            None
+        );
+        // (c) Not optional: the guard does not apply.
+        let mut mandatory = declined.clone();
+        mandatory.multi_target = None;
+        mandatory.optional_targeting = false;
+        assert_eq!(
+            resolve_effect_player_ref(&state, &mandatory, &controller),
+            Some(PlayerId(1))
+        );
+        // (d) A chosen target names its own controller.
+        let chosen = optional(
+            ChosenTargetSlots::Recorded(vec![0]),
+            vec![TargetRef::Object(bear)],
+        );
+        assert_eq!(
+            resolve_effect_player_ref(&state, &chosen, &controller),
+            Some(PlayerId(0))
+        );
+        // (e) The owner projection is guarded the same way.
+        assert_eq!(resolve_effect_player_ref(&state, &declined, &owner), None);
     }
 
     #[test]
