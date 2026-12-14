@@ -15398,8 +15398,8 @@ pub enum QuantityRef {
     /// - Rad:    CR 122.1i + CR 728.
     /// - Experience and Ticket are covered only by the generic CR 122.1.
     ///
-    /// Scope is limited to `Controller`, `Opponents`, and `All`. A read of
-    /// one player reached through a target, the receiving object, or an
+    /// Scope is any `CountScope` player population (controller, owner, scoped
+    /// or chosen player, opponents, all). A read of one player reached through a target, the receiving object, or an
     /// attack relation is `SinglePlayerCounter { kind, player }`.
     PlayerCounter {
         kind: PlayerCounterKind,
