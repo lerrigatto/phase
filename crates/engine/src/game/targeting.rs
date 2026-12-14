@@ -3300,7 +3300,7 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
         .all(|controller| *controller == Some(first))
         .then_some(first)
         // CR 508.3d: the shared declaration controller must agree with the
-        // event's triggering player (consistency guard, F5).
+        // event's triggering player (`extract_player_from_event`).
         .filter(|&player| {
             !matches!(event, GameEvent::AttackersDeclared { .. })
                 || extract_player_from_event(event, state) == Some(player)
@@ -3316,7 +3316,7 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
 /// incarnation, player and combat class but not the amount; the newest such
 /// record wins. Without a record (a legacy event), the incarnation read, else
 /// last-known information.
-fn combat_damage_source_controller(
+pub(crate) fn combat_damage_source_controller(
     state: &GameState,
     player_id: PlayerId,
     source_incarnations: &[crate::types::identifiers::ObjectIncarnationRef],

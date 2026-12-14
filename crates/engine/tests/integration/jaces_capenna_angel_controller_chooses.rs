@@ -120,7 +120,7 @@ fn jaces_capenna_dead_angels_controller_chooses_the_target() {
                 assert_eq!(trigger_controller, Some(P0));
                 let slot = target_slots.first().expect("one target slot");
                 assert!(slot.optional, "up to one: the slot is optional");
-                // The B1 seam: the event-relative chooser is resolved while the
+                // The event-relative chooser is resolved while the
                 // trigger is still announcing. A guard firing before the
                 // announcement would resolve no player, leaving the slot to
                 // the trigger's controller (`None`).

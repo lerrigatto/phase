@@ -17,12 +17,17 @@
 //!   - CR 120.1 + CR 510.2 + CR 603.2c: simultaneous combat damage to a player
 //!     is one batched event; "that opponent" is the controller of the creatures
 //!     that dealt it.
+//!   - CR 603.2c + CR 102.3 + CR 810.10: in Two-Headed Giant each opposing
+//!     controller's creatures are a separate occurrence; each opponent gets its
+//!     own counter, shared by its team.
 
 use engine::game::combat::AttackTarget;
+use engine::game::players::{team_life_total, team_poison_total};
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
+use engine::types::format::FormatConfig;
 use engine::types::game_state::{CombatDamageAssignmentMode, StackEntryKind, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
@@ -30,6 +35,7 @@ use engine::types::phase::Phase;
 use engine::types::player::PlayerId;
 
 const P2: PlayerId = PlayerId(2);
+const P3: PlayerId = PlayerId(3);
 
 const NORNS_DECREE_ORACLE: &str = "Whenever one or more creatures an opponent controls deal \
 combat damage to you, that opponent gets a poison counter.\nWhenever a player attacks, if one or \
@@ -707,4 +713,130 @@ fn norns_decree_stolen_trampler_with_redirected_share_still_poisons_the_attackin
 
     assert_eq!(poison(&runner, P1), 1, "the controller at the damage event");
     assert_eq!(poison(&runner, P0), 0, "not the Dreadmaw's new controller");
+}
+
+/// A Two-Headed Giant game (P0+P1 against P2+P3) at precombat main with
+/// Norn's Decree on P0's battlefield and a vanilla 2/2 Grizzly Bears for each
+/// entry of `bear_controllers`. Team B (P2 active) is made the active team so
+/// both of its players' creatures can attack in one combat (CR 805.10a).
+fn build_two_headed_giant(bear_controllers: &[PlayerId]) -> (GameRunner, Vec<ObjectId>) {
+    let mut scenario = GameScenario::new_with_format(FormatConfig::two_headed_giant(), 4, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    for seat in 0..4 {
+        scenario.with_library_top(PlayerId(seat), &["Library card A", "Library card B"]);
+    }
+    scenario.add_enchantment_from_oracle(P0, "Norn's Decree", NORNS_DECREE_ORACLE);
+    let bears = bear_controllers
+        .iter()
+        .map(|&controller| {
+            scenario
+                .add_creature(controller, "Grizzly Bears", 2, 2)
+                .id()
+        })
+        .collect();
+    let mut runner = scenario.build();
+    runner.state_mut().active_player = P2;
+    runner.state_mut().priority_player = P2;
+    runner.state_mut().waiting_for = WaitingFor::Priority { player: P2 };
+    (runner, bears)
+}
+
+/// Drive one Two-Headed Giant combat in which every Bear attacks P0 unblocked,
+/// until the combat damage triggers have resolved in the postcombat main
+/// phase. CR 805.5b: a shared team passes priority together. Returns whether
+/// the attack was declared and the stack drained in the postcombat main phase.
+fn run_two_headed_giant_combat(runner: &mut GameRunner, bears: &[ObjectId]) -> bool {
+    runner.advance_to_combat();
+    let mut attacked = false;
+    for _ in 0..200 {
+        if runner.state().phase == Phase::PostCombatMain && runner.state().stack.is_empty() {
+            return attacked;
+        }
+        match runner.state().waiting_for.clone() {
+            WaitingFor::DeclareAttackers { .. } if !attacked => {
+                attacked = true;
+                let declaration: Vec<_> = bears
+                    .iter()
+                    .map(|&bear| (bear, AttackTarget::Player(P0)))
+                    .collect();
+                runner
+                    .declare_attackers(&declaration)
+                    .expect("team B declares its Bears attacking P0");
+            }
+            WaitingFor::DeclareBlockers { .. } => {
+                runner.declare_blockers(&[]).expect("no blocks");
+            }
+            WaitingFor::OrderTriggers { triggers, .. } => {
+                runner
+                    .act(GameAction::OrderTriggers {
+                        order: (0..triggers.len()).collect(),
+                    })
+                    .expect("order triggers");
+            }
+            WaitingFor::Priority { .. } => {
+                runner.pass_holding_team().expect("the holding team passes");
+            }
+            other => panic!("unexpected prompt during combat: {other:?}"),
+        }
+    }
+    false
+}
+
+/// V1: Two-Headed Giant. P2's and P3's Bears both deal combat damage to P0,
+/// the Decree's controller, in one combat damage step. "One or more creatures
+/// an opponent controls" is one occurrence per opponent (CR 603.2c; Coveted
+/// Jewel ruling: it "triggers for each of them"), so P2 and P3 each get one
+/// poison counter, shared by their team (CR 810.10 + CR 810.10a), and P0's
+/// team gets none.
+#[test]
+fn norns_decree_two_headed_giant_poisons_each_damaging_opponent() {
+    let (mut runner, bears) = build_two_headed_giant(&[P2, P3]);
+    let team_life = team_life_total(runner.state(), P0);
+
+    assert!(
+        run_two_headed_giant_combat(&mut runner, &bears),
+        "reach guard: combat ran to the postcombat main phase"
+    );
+
+    assert_eq!(
+        team_life_total(runner.state(), P0),
+        team_life - 4,
+        "reach guard: both Bears dealt combat damage to P0"
+    );
+    assert_eq!(poison(&runner, P0), 0, "never the damaged player");
+    assert_eq!(
+        poison(&runner, P1),
+        0,
+        "never the damaged player's teammate"
+    );
+    assert_eq!(poison(&runner, P2), 1, "P2's creature dealt damage");
+    assert_eq!(poison(&runner, P3), 1, "P3's creature dealt damage");
+    assert_eq!(
+        team_poison_total(runner.state(), P2),
+        2,
+        "the opposing team shares both counters"
+    );
+}
+
+/// V2: one opponent's creatures stay one occurrence. Two of P2's Bears deal
+/// combat damage to P0 in one step, so P2 gets exactly one poison counter.
+#[test]
+fn norns_decree_two_headed_giant_one_opponents_creatures_poison_once() {
+    let (mut runner, bears) = build_two_headed_giant(&[P2, P2]);
+    let team_life = team_life_total(runner.state(), P0);
+
+    assert!(
+        run_two_headed_giant_combat(&mut runner, &bears),
+        "reach guard: combat ran to the postcombat main phase"
+    );
+
+    assert_eq!(
+        team_life_total(runner.state(), P0),
+        team_life - 4,
+        "reach guard: both Bears dealt combat damage to P0"
+    );
+    assert_eq!(poison(&runner, P2), 1, "one occurrence for one opponent");
+    assert_eq!(poison(&runner, P3), 0, "P3's creatures dealt no damage");
+    assert_eq!(poison(&runner, P0), 0);
+    assert_eq!(poison(&runner, P1), 0);
 }
