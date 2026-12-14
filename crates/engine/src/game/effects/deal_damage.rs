@@ -6761,6 +6761,15 @@ fn collect_matching_players(
                             source_id,
                         )
                     }
+                    // CR 506.3 + CR 508.6 + CR 506.4: each player being attacked
+                    // right now. Delegates to the single scope authority.
+                    PlayerFilter::BeingAttacked => crate::game::effects::matches_player_scope(
+                        state,
+                        p.id,
+                        &player_filter,
+                        source_controller,
+                        source_id,
+                    ),
                     PlayerFilter::HighestSpeed => {
                         let highest_speed = state
                             .players
@@ -7192,15 +7201,16 @@ fn collect_each_player_damage<'a>(
                     // CR 508.6 + CR 102.2: opponent of the controller attacking
                     // the enchanted player. Delegates to the single scope
                     // authority (live, kind-preserving, team-aware).
-                    PlayerFilter::OpponentAttackingEnchantedPlayer => {
-                        crate::game::effects::matches_player_scope(
-                            state,
-                            p.id,
-                            &player_filter,
-                            ability.controller,
-                            ability.source_id,
-                        )
-                    }
+                    // CR 506.3 + CR 508.6 + CR 506.4: each player being attacked
+                    // right now, through the same authority.
+                    PlayerFilter::OpponentAttackingEnchantedPlayer
+                    | PlayerFilter::BeingAttacked => crate::game::effects::matches_player_scope(
+                        state,
+                        p.id,
+                        &player_filter,
+                        ability.controller,
+                        ability.source_id,
+                    ),
                     // CR 508.6: opponent the subject attacked within scope.
                     PlayerFilter::OpponentAttacked { subject, scope } => {
                         p.id != ability.controller

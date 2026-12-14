@@ -3551,6 +3551,7 @@ fn player_filter_contains_input(
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay

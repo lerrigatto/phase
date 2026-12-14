@@ -270,6 +270,9 @@ fn scope_reaches_only_opponents(scope: &PlayerFilter) -> bool {
         // Each can name the controller, e.g. an opponent of a triggering opponent.
         PlayerFilter::Controller
         | PlayerFilter::All
+        // CR 506.2 + CR 802.1: the controller can be among the players being
+        // attacked (on an opponent's turn, or in a multiplayer game).
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay

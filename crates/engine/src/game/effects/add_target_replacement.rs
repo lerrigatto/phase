@@ -380,6 +380,7 @@ fn entry_counter_reference_is_deferred(qty: &QuantityRef) -> bool {
             | PlayerFilter::HasLostTheGame
             | PlayerFilter::OpponentAttacked { .. }
             | PlayerFilter::OpponentAttackingEnchantedPlayer
+            | PlayerFilter::BeingAttacked
             | PlayerFilter::All
             | PlayerFilter::AllExcept { .. }
             | PlayerFilter::HighestSpeed

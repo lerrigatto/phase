@@ -583,6 +583,11 @@ pub fn matches_player_scope(
                                 )
                             })
                     }
+                    // CR 506.3 + CR 508.6 + CR 506.4: live, kind-preserving; no
+                    // opponent restriction.
+                    PlayerFilter::BeingAttacked => {
+                        crate::game::combat::player_is_being_attacked(state, p.id)
+                    }
                     PlayerFilter::HighestSpeed => {
                         let highest_speed = state
                             .players
@@ -15999,6 +16004,7 @@ fn scope_keeps_scoped_whole_hand_shuffle_local(scope: &PlayerFilter) -> bool {
         | PlayerFilter::OpponentDealtDamage { .. }
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::HighestSpeed
         // Resolution-local ledgers ("… this way") and linked-exile piles.
         | PlayerFilter::ZoneChangedThisWay
@@ -19265,6 +19271,7 @@ fn player_filter_references_tracked_set(filter: &PlayerFilter) -> bool {
         | PlayerFilter::OpponentDealtDamage { .. }
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::OwnersOfCardsExiledBySource
@@ -39475,6 +39482,7 @@ fn scoped_player_matches_filter(
         | PlayerFilter::OpponentDealtDamage { .. }
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
         | PlayerFilter::OwnersOfCardsExiledBySource

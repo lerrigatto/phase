@@ -10542,6 +10542,7 @@ pub fn player_filter_contains(filter: &PlayerFilter, leaf: &dyn Fn(&TargetFilter
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
@@ -10853,6 +10854,7 @@ pub fn player_filter_grammar_any(
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
@@ -11605,6 +11607,7 @@ pub fn rewrite_player_filter_props<C>(
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
@@ -14162,6 +14165,7 @@ fn player_filter_has_unsupported_selected_ref(player: &PlayerFilter) -> bool {
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
@@ -17160,6 +17164,16 @@ pub enum PlayerFilter {
     /// not attacking that player), and an attacker removed from combat drops out
     /// (CR 506.4).
     OpponentAttackingEnchantedPlayer,
+    /// CR 506.3 + CR 508.6 + CR 506.4: each player a creature is attacking
+    /// right now. Attacking a player's planeswalker or a battle they protect is
+    /// not attacking that player (CR 506.3); an attacker removed from combat
+    /// stops counting (CR 506.4). A live read through
+    /// `combat::player_is_being_attacked`, never the declaration ledger. A
+    /// population: no controller or opponent restriction.
+    ///
+    /// Class: "players being attacked" — Pack Attack, Commander Liara Portyr,
+    /// Norn's Decree.
+    BeingAttacked,
     /// All players.
     All,
     /// CR 608.2c + CR 109.4 + CR 608.2h: Non-eliminated players matching
@@ -31446,6 +31460,7 @@ fn quantity_ref_recipient_read_with(
             | PlayerFilter::HasLostTheGame
             | PlayerFilter::OpponentAttacked { .. }
             | PlayerFilter::OpponentAttackingEnchantedPlayer
+            | PlayerFilter::BeingAttacked
             | PlayerFilter::All
             | PlayerFilter::AllExcept { .. }
             | PlayerFilter::HighestSpeed

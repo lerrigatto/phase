@@ -21684,7 +21684,10 @@ pub(crate) fn player_filter_binding_diverges(player: &PlayerFilter, reader: Bind
         | PlayerFilter::HighestSpeed
         | PlayerFilter::OpponentLostLife
         | PlayerFilter::OpponentGainedLife
-        | PlayerFilter::OpponentAttackingEnchantedPlayer => false,
+        | PlayerFilter::OpponentAttackingEnchantedPlayer
+        // CR 506.3 + CR 508.6: live combat state, read the same way by every
+        // reader.
+        | PlayerFilter::BeingAttacked => false,
     }
 }
 
@@ -25272,6 +25275,8 @@ fn evaluate_trigger_condition_with_source(
             // CR 508.6: a set-valued attacking-the-enchanted-player predicate is
             // likewise set-valued — no single-player "whose turn" semantic.
             | PlayerFilter::OpponentAttackingEnchantedPlayer
+            // CR 508.6: "players being attacked" is likewise set-valued.
+            | PlayerFilter::BeingAttacked
             | PlayerFilter::All
             // CR 608.2c: a set-valued "all players except an anchor" population
             // has no single-player "whose turn" semantic. Fail-closed. A union

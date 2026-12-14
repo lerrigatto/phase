@@ -6948,6 +6948,13 @@ fn scan_player_filter(x: &PlayerFilter, mode: ScanMode) -> Axes<'_> {
         // AttachedTo host. Neither is an event-context or projected-growth
         // resource, matching the `OpponentAttacked` / `DefendingPlayer` arms.
         PlayerFilter::OpponentAttackingEnchantedPlayer => Axes::NONE,
+        // CR 506.4 + CR 603.3b: a live combat population a sibling resolving first
+        // can change (remove from combat, destroy an attacker), mirroring
+        // TargetFilter::AttackedPlayerOrPlaneswalker without its event read.
+        PlayerFilter::BeingAttacked => Axes {
+            sibling: SiblingReads::Any,
+            ..Axes::NONE
+        },
         PlayerFilter::All => Axes::NONE,
         PlayerFilter::AllExcept {
             exclude,
@@ -16307,6 +16314,26 @@ mod attacked_referent_scan_tests {
                 mode,
             );
             assert!(!none.event && !none.sibling.is_read(), "contrast: {mode:?}");
+        }
+    }
+
+    /// CR 506.4 + CR 603.3b: "players being attacked" is a live combat
+    /// population; a sibling trigger resolving first can remove an attacker from
+    /// combat and change it. No bound event is read (unlike
+    /// AttackedPlayerOrPlaneswalker) and no projected player resource.
+    #[test]
+    fn being_attacked_scan_axes() {
+        for mode in [ScanMode::Conservative, ScanMode::LoopFirewall] {
+            let axes = scan_player_filter(&PlayerFilter::BeingAttacked, mode);
+            assert!(
+                axes.sibling.is_read() && !axes.event && !axes.projected,
+                "{mode:?}"
+            );
+            let inert = scan_player_filter(&PlayerFilter::Controller, mode);
+            assert!(
+                !inert.sibling.is_read() && !inert.event && !inert.projected,
+                "contrast: {mode:?}"
+            );
         }
     }
 }

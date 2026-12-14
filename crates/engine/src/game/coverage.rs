@@ -2561,6 +2561,7 @@ fn fmt_player_filter(pf: &PlayerFilter) -> String {
         PlayerFilter::OpponentAttackingEnchantedPlayer => {
             "each opponent attacking the enchanted player"
         }
+        PlayerFilter::BeingAttacked => "each player being attacked",
         PlayerFilter::All => "each player",
         // CR 109.4: `AllExcept` is a recursive carrier — the excluded player is
         // itself a `PlayerFilter`, so two different exclusions must not render
@@ -13345,6 +13346,9 @@ fn player_filter_feature(scope: &PlayerFilter) -> (&'static str, FeatureSupport)
         PlayerFilter::OpponentAttackingEnchantedPlayer => {
             ("OpponentAttackingEnchantedPlayer", Handled)
         }
+        // CR 506.3 + CR 508.6 + CR 506.4: resolved live by
+        // `combat::player_is_being_attacked` through `matches_player_scope`.
+        PlayerFilter::BeingAttacked => ("BeingAttacked", Handled),
         PlayerFilter::HighestSpeed => ("HighestSpeed", Handled),
         // CR 109.4: the ability's controller alone. Resolved by
         // `speed_effects::players_for_filter` and `matches_player_scope`.
@@ -18829,6 +18833,8 @@ mod tests {
             PlayerFilter::ChosenPlayer { index: 0 },
             PlayerFilter::ChosenPlayer { index: 1 },
             PlayerFilter::ParentObjectTargetController,
+            // CR 506.3 + CR 508.6: the live "players being attacked" population.
+            PlayerFilter::BeingAttacked,
         ] {
             assert_eq!(
                 player_filter_feature(&with_controller(member.clone())),
@@ -18859,6 +18865,11 @@ mod tests {
             player_filter_feature(&PlayerFilter::TriggeringSourceController),
             ("TriggeringSourceController", FeatureSupport::Handled),
             "the trigger event object's controller is a supported scope"
+        );
+        assert_eq!(
+            player_filter_feature(&PlayerFilter::BeingAttacked),
+            ("BeingAttacked", FeatureSupport::Handled),
+            "the live being-attacked population resolves through matches_player_scope"
         );
     }
 

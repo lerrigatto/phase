@@ -88,7 +88,9 @@ pub(crate) fn players_for_filter(
         // attacking the enchanted player (the Commander 2017 "each opponent
         // attacking that player does the same" curse rider). Delegates to the
         // single scope authority (live, kind-preserving, team-aware).
-        PlayerFilter::OpponentAttackingEnchantedPlayer => state
+        // CR 506.3 + CR 508.6 + CR 506.4: each player being attacked right now,
+        // through the same authority (no opponent restriction).
+        PlayerFilter::OpponentAttackingEnchantedPlayer | PlayerFilter::BeingAttacked => state
             .players
             .iter()
             .filter(|player| !player.is_eliminated)

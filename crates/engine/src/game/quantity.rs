@@ -11526,11 +11526,13 @@ pub(crate) fn player_count_matching_ids(
                     // attacking the enchanted player (live combat membership).
                     // Delegates to the single-authority predicate in
                     // `matches_player_scope`.
-                    PlayerFilter::OpponentAttackingEnchantedPlayer => {
-                        crate::game::effects::matches_player_scope(
-                            state, p.id, filter, controller, source_id,
-                        )
-                    }
+                    // CR 506.3 + CR 508.6 + CR 506.4: each player being
+                    // attacked right now (live, kind-preserving, no opponent
+                    // restriction), through the same authority.
+                    PlayerFilter::OpponentAttackingEnchantedPlayer
+                    | PlayerFilter::BeingAttacked => crate::game::effects::matches_player_scope(
+                        state, p.id, filter, controller, source_id,
+                    ),
                     PlayerFilter::All => true,
                     // CR 608.2c + CR 109.4: all players except the anchor's
                     // set (count context). Uses the generic predicate
@@ -29379,6 +29381,147 @@ mod tests {
         let event = attack_event(attacker, &[p0, p2]);
         let count = resolve_quantity_for_trigger_check(&state, &expr, p0, None, Some(&event));
         assert_eq!(count, 0, "every opponent of P1 is attacked → count 0");
+    }
+
+    /// CR 506.3 + CR 508.6 + CR 506.4: `PlayerCount { BeingAttacked }` counts the
+    /// players a creature is attacking right now. It is the X of Pack Attack
+    /// ("Attacking creatures get +X/+0 until end of turn, where X is the number
+    /// of players being attacked. Draw a card.") and Commander Liara Portyr
+    /// ("…cost {X} less to cast, where X is the number of players being
+    /// attacked. …"), whose ruling reads: "If you attack a planeswalker but don't
+    /// also attack that planeswalker's controller, that player won't count toward
+    /// the value of X."
+    ///
+    /// Discriminating: an OAEP-style opponent conjunct drops P0 (V1); a ledger
+    /// read counts P2 through its planeswalker and battle (V2) and keeps counting
+    /// after the attacker leaves combat (V3, V3b).
+    #[test]
+    fn player_count_being_attacked_counts_only_live_direct_attacks() {
+        use crate::game::combat::{commit_attack_declaration, AttackTarget};
+        use crate::game::effects::remove_from_combat::remove_object_from_combat;
+        use crate::game::effects::speed_effects::players_for_filter;
+
+        let (p0, p1, p2) = (PlayerId(0), PlayerId(1), PlayerId(2));
+        let filter = PlayerFilter::BeingAttacked;
+        let expr = QuantityExpr::Ref {
+            qty: QuantityRef::PlayerCount {
+                filter: filter.clone(),
+            },
+        };
+        let count = |state: &GameState| resolve_quantity(state, &expr, p0, ObjectId(0));
+        let ids = |state: &GameState| {
+            player_count_matching_ids(state, &filter, p0, QuantityContext::new(ObjectId(0)))
+        };
+        let recipients = |state: &GameState, src: ObjectId| {
+            players_for_filter(
+                state,
+                &filter,
+                &ResolvedAbility::new(
+                    Effect::TargetOnly {
+                        target: TargetFilter::Any,
+                    },
+                    vec![],
+                    src,
+                    p2,
+                ),
+            )
+        };
+        let with_core_type = |state: &mut GameState, owner: PlayerId, name: &str, ty: CoreType| {
+            let id = create_object(
+                state,
+                CardId(state.next_object_id),
+                owner,
+                name.to_string(),
+                Zone::Battlefield,
+            );
+            state
+                .objects
+                .get_mut(&id)
+                .unwrap()
+                .card_types
+                .core_types
+                .push(ty);
+            id
+        };
+
+        // P1 attacks P0 directly, P2's planeswalker, and a battle P2 protects.
+        let build = || {
+            let mut state = GameState::new(FormatConfig::commander(), 3, 42);
+            state.active_player = p1;
+            state.turn_number = 2;
+            let a1 = with_core_type(&mut state, p1, "A1", CoreType::Creature);
+            let a2 = with_core_type(&mut state, p1, "A2", CoreType::Creature);
+            let a3 = with_core_type(&mut state, p1, "A3", CoreType::Creature);
+            let pw = with_core_type(&mut state, p2, "P2 Walker", CoreType::Planeswalker);
+            let battle = with_core_type(&mut state, p0, "Battle", CoreType::Battle);
+            state
+                .objects
+                .get_mut(&battle)
+                .unwrap()
+                .chosen_attributes
+                .push(crate::types::ability::ChosenAttribute::Player(p2));
+            let mut events = Vec::new();
+            commit_attack_declaration(
+                &mut state,
+                &[
+                    (a1, AttackTarget::Player(p0)),
+                    (a2, AttackTarget::Planeswalker(pw)),
+                    (a3, AttackTarget::Battle(battle)),
+                ],
+                &[],
+                &mut events,
+            );
+            (state, a1)
+        };
+
+        // V4: no combat, nobody is being attacked.
+        let mut idle = GameState::new(FormatConfig::commander(), 3, 42);
+        idle.active_player = p1;
+        idle.turn_number = 2;
+        assert_eq!(count(&idle), 0, "V4: no combat counts nobody");
+
+        // V1: the direct attack counts, and the population ignores the
+        // controller relation (P0 is the controller AND the attacked player).
+        let (mut state, a1) = build();
+        assert_eq!(count(&state), 1, "V1: only P0 is attacked directly");
+        assert_eq!(ids(&state), vec![p0], "V1: the counted player is P0");
+
+        // V2: planeswalker and battle attacks are not attacks on P2 (CR 506.3),
+        // although the declaration ledger collapses both to P2 (CR 508.5).
+        assert!(
+            state.player_attacked_player_this_combat(p1, p2),
+            "V2 precondition: the ledger records P1 attacking P2"
+        );
+        assert!(!ids(&state).contains(&p2), "V2: P2 is not being attacked");
+
+        // V5: recipient routing through `players_for_filter`.
+        let src = ObjectId(0);
+        assert_eq!(recipients(&state, src), vec![p0], "V5: P0 is the recipient");
+
+        // V3: an attacker removed from combat stops counting (CR 506.4).
+        remove_object_from_combat(&mut state, a1);
+        assert_eq!(count(&state), 0, "V3: removed attacker no longer counts");
+        assert!(
+            recipients(&state, src).is_empty(),
+            "V5 after V3: no recipient once the attacker is removed"
+        );
+
+        // V3b: an attacker still listed after leaving the battlefield stops
+        // counting (CR 506.4).
+        let (mut state, a1) = build();
+        assert_eq!(count(&state), 1, "V3b reach guard");
+        state.objects.get_mut(&a1).unwrap().zone = Zone::Graveyard;
+        assert!(
+            state
+                .combat
+                .as_ref()
+                .unwrap()
+                .attackers
+                .iter()
+                .any(|info| info.object_id == a1),
+            "V3b precondition: the departed attacker is still listed"
+        );
+        assert_eq!(count(&state), 0, "V3b: departed attacker no longer counts");
     }
 
     /// CR 608.2c + CR 614.6: A merged chain tracked set whose members were
