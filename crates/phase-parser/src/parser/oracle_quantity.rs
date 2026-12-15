@@ -1712,6 +1712,11 @@ fn parse_for_each_opponent_player_attribute_clause(clause: &str) -> Option<Quant
             map(parse_battlefield_entries_attr_clause, |(a, n)| {
                 (a, Comparator::GE, QuantityExpr::Fixed { value: n })
             }),
+            // CR 122.1f: "opponent who has / with N or more poison counters"
+            // (Geth's Summons, Wurmquake) — the whole player-counter kind class.
+            map(parse_player_counter_attr_clause, |(a, n)| {
+                (a, Comparator::GE, QuantityExpr::Fixed { value: n })
+            }),
         ))
         .parse(input)?;
         Ok((input, (relation, attr, comparator, value_expr)))
@@ -1869,12 +1874,12 @@ fn parse_player_population(input: &str) -> OracleResult<'_, PlayerRelation> {
     .parse(input)
 }
 
-/// CR 122.1 + CR 122.2: "who have/has N or more <kind> counters" → the candidate's
-/// named player-counter total. Delegates kind recognition to the shared
-/// `parse_player_counter_kind` grammar so poison / rad / experience / ticket are
-/// all covered.
+/// CR 122.1 + CR 122.1f + CR 122.2: "who have/has N or more <kind> counters" or
+/// "with N or more <kind> counters" → the candidate's named player-counter total.
+/// Delegates kind recognition to the shared `parse_player_counter_kind` grammar so
+/// poison / rad / experience / ticket are all covered.
 fn parse_player_counter_attr_clause(input: &str) -> OracleResult<'_, (QuantityRef, i32)> {
-    let (input, _) = alt((tag("who have "), tag("who has "))).parse(input)?;
+    let (input, _) = alt((tag("who have "), tag("who has "), tag("with "))).parse(input)?;
     let (input, n) = nom_primitives::parse_number(input)?;
     let (input, _) = tag(" or more ").parse(input)?;
     let (input, kind) = nom_quantity::parse_player_counter_kind(input)?;
@@ -6668,6 +6673,65 @@ mod tests {
                 }
                 other => panic!("Expected PlayerAttribute({phrase}), got {other:?}"),
             }
+        }
+    }
+
+    // CR 122.1f: the for-each population arm reads the player-counter
+    // attribute in both "with" (Wurmquake) and "who has" (Geth's Summons)
+    // wording; a non-counter tail is not swallowed.
+    #[test]
+    fn for_each_opponent_with_n_poison_counters_is_player_attribute_count() {
+        use crate::types::player::PlayerCounterKind;
+        let expected = QuantityRef::PlayerCount {
+            filter: PlayerFilter::PlayerAttribute {
+                relation: PlayerRelation::Opponent,
+                attr: Box::new(QuantityRef::PlayerCounter {
+                    kind: PlayerCounterKind::Poison,
+                    scope: CountScope::ScopedPlayer,
+                }),
+                comparator: Comparator::GE,
+                value: Box::new(QuantityExpr::Fixed { value: 3 }),
+            },
+        };
+        assert_eq!(
+            parse_for_each_clause("opponent with three or more poison counters"),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_for_each_clause("opponent who has three or more poison counters"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_for_each_clause("opponent with three or more cards in library"),
+            None
+        );
+    }
+
+    // CR 122.1: the "with" wording cascades into the "the number of …"
+    // population predicate for every player-counter kind.
+    #[test]
+    fn parse_quantity_ref_opponents_with_n_rad_counters() {
+        use crate::types::player::PlayerCounterKind;
+        match parse_quantity_ref("the number of opponents with two or more rad counters") {
+            Some(QuantityRef::PlayerCount {
+                filter:
+                    PlayerFilter::PlayerAttribute {
+                        relation: PlayerRelation::Opponent,
+                        attr,
+                        comparator: Comparator::GE,
+                        value,
+                    },
+            }) => {
+                assert_eq!(
+                    *attr,
+                    QuantityRef::PlayerCounter {
+                        kind: PlayerCounterKind::Rad,
+                        scope: CountScope::ScopedPlayer,
+                    }
+                );
+                assert_eq!(*value, QuantityExpr::Fixed { value: 2 });
+            }
+            other => panic!("Expected PlayerAttribute(rad), got {other:?}"),
         }
     }
 

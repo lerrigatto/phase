@@ -1,0 +1,312 @@
+//! Geth's Summons — per-opponent graveyard fanout over the poisoned opponents.
+//!
+//! Oracle text (verbatim): "Return up to one target creature card from your
+//! graveyard to the battlefield.\nCorrupted — For each opponent who has three or
+//! more poison counters as you cast this spell, put up to one target creature
+//! card from that player's graveyard onto the battlefield under your control."
+//!
+//! CR 115.1a + CR 601.2c: one optional target slot per opponent with three or
+//! more poison counters (CR 122.1f), each restricted to that opponent's
+//! graveyard, chosen as the spell is cast. Once the number of targets is
+//! determined it doesn't change (CR 601.2c), so losing poison counters before
+//! resolution does not skip the instruction; only an illegal target is
+//! unaffected (CR 608.2b). "Under your control" puts the card onto the
+//! battlefield under the caster's control, its owner unchanged (CR 110.2).
+
+use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::game::zones::move_to_zone;
+use engine::types::ability::TargetRef;
+use engine::types::actions::GameAction;
+use engine::types::game_state::{CastPaymentMode, WaitingFor};
+use engine::types::identifiers::ObjectId;
+use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
+use engine::types::phase::Phase;
+use engine::types::player::PlayerId;
+use engine::types::zones::Zone;
+
+const P2: PlayerId = PlayerId(2);
+
+const GETHS_SUMMONS: &str = "Return up to one target creature card from your graveyard to the battlefield.\nCorrupted — For each opponent who has three or more poison counters as you cast this spell, put up to one target creature card from that player's graveyard onto the battlefield under your control.";
+
+struct Board {
+    runner: GameRunner,
+    spell: ObjectId,
+    mine: ObjectId,
+    my_other: ObjectId,
+    p1_card: ObjectId,
+    p2_card: ObjectId,
+}
+
+/// Three players; each holds one creature card in their graveyard (P0 two).
+/// P0 casts Geth's Summons from hand for {2}{B}{B}.
+fn board(p1_poison: u32, p2_poison: u32) -> Board {
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.at_phase(Phase::PreCombatMain);
+    let spell = scenario
+        .add_spell_to_hand_from_oracle(P0, "Geth's Summons", false, GETHS_SUMMONS)
+        .with_mana_cost(ManaCost::Cost {
+            shards: vec![ManaCostShard::Black, ManaCostShard::Black],
+            generic: 2,
+        })
+        .id();
+    let mine = scenario.add_creature_to_graveyard(P0, "My Bear", 2, 2).id();
+    let my_other = scenario
+        .add_creature_to_graveyard(P0, "My Other Bear", 2, 2)
+        .id();
+    let p1_card = scenario.add_creature_to_graveyard(P1, "P1 Ogre", 3, 3).id();
+    let p2_card = scenario.add_creature_to_graveyard(P2, "P2 Ogre", 3, 3).id();
+    let mut runner = scenario.build();
+    {
+        let state = runner.state_mut();
+        state.players[P1.0 as usize].poison_counters = p1_poison;
+        state.players[P2.0 as usize].poison_counters = p2_poison;
+        for _ in 0..4 {
+            state.add_mana_to_pool(
+                P0,
+                ManaUnit::new(ManaType::Black, ObjectId(0), false, vec![]),
+            );
+        }
+    }
+    Board {
+        runner,
+        spell,
+        mine,
+        my_other,
+        p1_card,
+        p2_card,
+    }
+}
+
+/// What the caster was asked while announcing targets.
+struct Announcement {
+    /// The fanout seats, in prompt order. A fanout under another instruction
+    /// publishes its pinned seat step (the seat's one legal player); it is not
+    /// a target (CR 115.10a).
+    seats: Vec<PlayerId>,
+    /// Each object-target prompt's offered targets, in order.
+    object_prompts: Vec<Vec<TargetRef>>,
+}
+
+/// Cast the spell, answering each seat step with its pinned player and each
+/// object prompt with the first of `wanted` it offers (or no target). Stops once
+/// the spell is on the stack with priority open.
+fn cast_choosing(board: &mut Board, wanted: &[ObjectId]) -> Announcement {
+    let runner = &mut board.runner;
+    let card_id = runner.state().objects[&board.spell].card_id;
+    runner
+        .act(GameAction::CastSpell {
+            object_id: board.spell,
+            card_id,
+            targets: vec![],
+            payment_mode: CastPaymentMode::Auto,
+        })
+        .expect("cast Geth's Summons");
+    let mut announcement = Announcement {
+        seats: Vec::new(),
+        object_prompts: Vec::new(),
+    };
+    for _ in 0..16 {
+        match runner.state().waiting_for.clone() {
+            WaitingFor::TargetSelection { selection, .. } => {
+                let offered = selection.current_legal_targets.clone();
+                let pick = if let [TargetRef::Player(seat)] = offered.as_slice() {
+                    announcement.seats.push(*seat);
+                    Some(TargetRef::Player(*seat))
+                } else {
+                    announcement.object_prompts.push(offered.clone());
+                    wanted
+                        .iter()
+                        .map(|id| TargetRef::Object(*id))
+                        .find(|target| offered.contains(target))
+                };
+                runner
+                    .act(GameAction::ChooseTarget {
+                        target: pick.clone(),
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("ChooseTarget {pick:?} from {offered:?} rejected: {error:?}")
+                    });
+            }
+            WaitingFor::Priority { .. } => {
+                assert!(
+                    runner
+                        .state()
+                        .stack
+                        .iter()
+                        .any(|entry| entry.id == board.spell),
+                    "reach: Geth's Summons is on the stack"
+                );
+                return announcement;
+            }
+            other => panic!("unexpected prompt while casting: {other:?}"),
+        }
+    }
+    panic!("the cast never committed to the stack");
+}
+
+/// Pass priority until the stack is empty; no other prompt may open.
+fn resolve(runner: &mut GameRunner) {
+    for _ in 0..16 {
+        match runner.state().waiting_for.clone() {
+            WaitingFor::Priority { .. } if runner.state().stack.is_empty() => return,
+            WaitingFor::Priority { .. } => {
+                runner.act(GameAction::PassPriority).expect("pass priority");
+            }
+            other => panic!("unexpected prompt while resolving: {other:?}"),
+        }
+    }
+    panic!("the stack did not empty");
+}
+
+fn zone_of(runner: &GameRunner, id: ObjectId) -> Zone {
+    runner.state().objects[&id].zone
+}
+
+fn assert_returned_under_p0(runner: &GameRunner, id: ObjectId, owner: PlayerId) {
+    let obj = &runner.state().objects[&id];
+    assert_eq!(obj.zone, Zone::Battlefield, "{} returned", obj.name);
+    assert_eq!(
+        obj.controller, P0,
+        "{} is under the caster's control",
+        obj.name
+    );
+    assert_eq!(obj.owner, owner, "{} keeps its owner", obj.name);
+}
+
+/// G1: one poisoned opponent seats one fanout slot restricted to that
+/// opponent's graveyard; the unpoisoned opponent has no seat.
+#[test]
+fn one_poisoned_opponent_returns_only_that_players_creature() {
+    let mut board = board(3, 2);
+    let wanted = [board.mine, board.p1_card, board.p2_card];
+    let announced = cast_choosing(&mut board, &wanted);
+    assert!(
+        announced.object_prompts[0].contains(&TargetRef::Object(board.mine)),
+        "reach: the first slot offers P0's own creature card"
+    );
+    assert_eq!(
+        announced.seats,
+        vec![P1],
+        "only the poisoned opponent is seated"
+    );
+    assert_eq!(
+        announced.object_prompts.len(),
+        2,
+        "your-graveyard slot plus one fanout seat"
+    );
+    assert_eq!(
+        announced.object_prompts[1],
+        vec![TargetRef::Object(board.p1_card)],
+        "P1's slot excludes P2's and P0's cards"
+    );
+    resolve(&mut board.runner);
+    assert_returned_under_p0(&board.runner, board.mine, P0);
+    assert_returned_under_p0(&board.runner, board.p1_card, P1);
+    assert_eq!(zone_of(&board.runner, board.p2_card), Zone::Graveyard);
+}
+
+/// G1b: two poisoned opponents seat two slots in APNAP order from the caster,
+/// each restricted to its own graveyard; both creatures return under P0.
+#[test]
+fn two_poisoned_opponents_each_return_their_own_creature() {
+    let mut board = board(3, 3);
+    let wanted = [board.mine, board.p1_card, board.p2_card];
+    let announced = cast_choosing(&mut board, &wanted);
+    assert_eq!(announced.seats, vec![P1, P2], "APNAP order from the caster");
+    assert_eq!(
+        announced.object_prompts.len(),
+        3,
+        "your-graveyard slot plus exactly two fanout seats, no extra prompt"
+    );
+    assert_eq!(
+        announced.object_prompts[1],
+        vec![TargetRef::Object(board.p1_card)]
+    );
+    assert_eq!(
+        announced.object_prompts[2],
+        vec![TargetRef::Object(board.p2_card)]
+    );
+    assert!(
+        announced.object_prompts[1..]
+            .iter()
+            .all(|offered| !offered.contains(&TargetRef::Object(board.mine))),
+        "P0's own creature card is never offered by an opponent's seat"
+    );
+    resolve(&mut board.runner);
+    assert_returned_under_p0(&board.runner, board.mine, P0);
+    assert_returned_under_p0(&board.runner, board.p1_card, P1);
+    assert_returned_under_p0(&board.runner, board.p2_card, P2);
+    assert!(board.runner.state().stack.is_empty());
+}
+
+/// G2: no opponent at three poison counters seats no fanout slot, and the
+/// single-iteration resolution moves nothing beyond the first instruction.
+#[test]
+fn no_poisoned_opponent_seats_nothing() {
+    let mut board = board(2, 0);
+    let wanted = [board.mine];
+    let announced = cast_choosing(&mut board, &wanted);
+    assert!(announced.seats.is_empty(), "no opponent is seated");
+    assert_eq!(
+        announced.object_prompts.len(),
+        1,
+        "only the your-graveyard slot"
+    );
+    resolve(&mut board.runner);
+    assert_returned_under_p0(&board.runner, board.mine, P0);
+    assert_eq!(zone_of(&board.runner, board.my_other), Zone::Graveyard);
+    assert_eq!(zone_of(&board.runner, board.p1_card), Zone::Graveyard);
+    assert_eq!(zone_of(&board.runner, board.p2_card), Zone::Graveyard);
+}
+
+/// G3: CR 601.2c — the opponent loses its poison counters after the cast; the
+/// announced target is still legal, so it still returns.
+#[test]
+fn poison_removed_before_resolution_still_returns_announced_target() {
+    let mut board = board(3, 0);
+    let wanted = [board.mine, board.p1_card];
+    let announced = cast_choosing(&mut board, &wanted);
+    assert_eq!(announced.seats, vec![P1], "reach: P1's seat was announced");
+    board.runner.state_mut().players[P1.0 as usize].poison_counters = 0;
+    resolve(&mut board.runner);
+    assert_returned_under_p0(&board.runner, board.mine, P0);
+    assert_returned_under_p0(&board.runner, board.p1_card, P1);
+}
+
+/// G4: "up to one" — declining P1's seat moves nothing from P1's graveyard.
+#[test]
+fn declined_seat_moves_nothing_from_that_graveyard() {
+    let mut board = board(3, 0);
+    let wanted = [board.mine];
+    let announced = cast_choosing(&mut board, &wanted);
+    assert_eq!(
+        announced.object_prompts[1],
+        vec![TargetRef::Object(board.p1_card)],
+        "reach: P1's seat offered its creature"
+    );
+    resolve(&mut board.runner);
+    assert_returned_under_p0(&board.runner, board.mine, P0);
+    assert_eq!(zone_of(&board.runner, board.p1_card), Zone::Graveyard);
+}
+
+/// G5: CR 608.2b — the fanout target leaves the graveyard in response; the
+/// spell still resolves for its legal target.
+#[test]
+fn fanout_target_leaving_graveyard_does_not_stop_the_rest() {
+    let mut board = board(3, 0);
+    let wanted = [board.mine, board.p1_card];
+    let announced = cast_choosing(&mut board, &wanted);
+    assert_eq!(announced.seats, vec![P1], "reach: P1's seat was announced");
+    {
+        let mut events = Vec::new();
+        move_to_zone(
+            board.runner.state_mut(),
+            board.p1_card,
+            Zone::Exile,
+            &mut events,
+        );
+    }
+    resolve(&mut board.runner);
+    assert_returned_under_p0(&board.runner, board.mine, P0);
+    assert_eq!(zone_of(&board.runner, board.p1_card), Zone::Exile);
+}

@@ -18,9 +18,9 @@ use crate::types::ability::{
     ControllerRef, DamageReplacementTargetRole, DeclaredPlayerTargetSlot, EachDamageRecipient,
     Effect, EffectError, EffectKind, EffectScope, FilterProp, ModalChoice, ModalSelectionCondition,
     ModalSelectionConstraint, MultiTargetSpec, ObjectProperty, ObjectScope,
-    ParentTargetMissingReason, PlayerFilter, PreventionAmount, PtValue, QuantityExpr, QuantityRef,
-    ResolvedAbility, SharedQuality, SharedQualityRelation, SpellContext, SubAbilityLink,
-    TargetChoiceTiming, TargetFilter, TargetReadOrigin, TargetRef, TypedFilter,
+    ParentTargetMissingReason, PlayerFilter, PlayerRelation, PreventionAmount, PtValue,
+    QuantityExpr, QuantityRef, ResolvedAbility, SharedQuality, SharedQualityRelation, SpellContext,
+    SubAbilityLink, TargetChoiceTiming, TargetFilter, TargetReadOrigin, TargetRef, TypedFilter,
 };
 #[cfg(test)]
 use crate::types::ability::{
@@ -10058,6 +10058,9 @@ pub(crate) fn per_player_target_fanout_population(
     }
 
     // Shape B preserves the legacy opponent-only repeat with an implicit controller.
+    // CR 601.2c + CR 122.1f: an opponent population narrowed by a player attribute
+    // ("for each opponent who has three or more poison counters as you cast this
+    // spell" — Geth's Summons) is read as the targets are announced.
     match (controller, maximum, ability.repeat_for.as_ref()) {
         (
             None | Some(ControllerRef::You),
@@ -10065,12 +10068,32 @@ pub(crate) fn per_player_target_fanout_population(
             Some(QuantityExpr::Ref {
                 qty:
                     QuantityRef::PlayerCount {
-                        filter: population @ PlayerFilter::Opponent,
+                        filter:
+                            population @ (PlayerFilter::Opponent
+                            | PlayerFilter::PlayerAttribute {
+                                relation: PlayerRelation::Opponent,
+                                ..
+                            }),
                     },
             }),
         ) => Some(population),
         _ => None,
     }
+}
+
+/// CR 601.2c: once the number of targets is determined it doesn't change, even if the
+/// information used to determine it does. A fanout population defined by a
+/// player attribute is fixed at announcement, so the instruction resolves once
+/// over its announced targets. CR 800.4a: an Opponent/All population changes
+/// only when a player leaves the game; while any opponent remains the live count
+/// stays at least 1, so every announced target is still acted on and only the
+/// number of repetitions of the same instruction differs, so the live repeat
+/// count is left in place for those (residual: repeated repetitions).
+pub(crate) fn per_player_target_fanout_fixes_population(ability: &ResolvedAbility) -> bool {
+    matches!(
+        per_player_target_fanout_population(ability),
+        Some(PlayerFilter::PlayerAttribute { .. })
+    )
 }
 
 /// CR 115.1: Order the available seats for presentation, active seat first.
@@ -10083,12 +10106,37 @@ fn per_player_fanout_players(state: &GameState, ability: &ResolvedAbility) -> Ve
     players::apnap_order_from(state, None, ability.controller)
         .into_iter()
         .filter(|&id| {
-            (*population == PlayerFilter::All || id != ability.controller)
+            fanout_seat_in_population(state, ability, population, id)
                 && players::player_exists_for_choice(state, id)
         })
         .collect()
 }
 
+/// CR 115.1 + CR 122.1f: whether `player` holds a seat in the fanout population.
+/// A player-attribute population ("opponent who has three or more poison
+/// counters") is read through the single player-scope authority.
+fn fanout_seat_in_population(
+    state: &GameState,
+    ability: &ResolvedAbility,
+    population: &PlayerFilter,
+    player: PlayerId,
+) -> bool {
+    match population {
+        PlayerFilter::All => true,
+        PlayerFilter::Opponent => player != ability.controller,
+        attribute => crate::game::effects::matches_player_scope(
+            state,
+            player,
+            attribute,
+            ability.controller,
+            ability.source_id,
+        ),
+    }
+}
+
+// CR 601.2c + CR 115.7: binder seats are recomputed from the live population.
+// A player-attribute seat matches its announcement unless the attribute changed
+// before a later retarget (residual: the retarget reads the current population).
 fn per_player_fanout_constraint_targets(
     state: &GameState,
     ability: &ResolvedAbility,
@@ -10359,6 +10407,8 @@ fn validate_per_player_target_fanout_targets(
     // before and never published or stamped.
     // Limit the live population check to the new all-player shape. The
     // opponent path historically revalidates just the announced object.
+    // CR 601.2c: a player-attribute seat ("opponent who has three or more
+    // poison counters") is latched at announcement and not live-rechecked.
     let live_population = (per_player_target_fanout_population(ability)
         == Some(&PlayerFilter::All))
     .then(|| per_player_fanout_players(state, ability));
@@ -27141,6 +27191,90 @@ mod tests {
                 .contains(&TargetRef::Object(controller_permanent))),
             "the controller's own permanents are never offered by an opponent's slot"
         );
+    }
+
+    /// "opponent who has three or more poison counters" — the Shape B
+    /// population Geth's Summons lowers to.
+    fn poisoned_opponent_population() -> PlayerFilter {
+        PlayerFilter::PlayerAttribute {
+            relation: PlayerRelation::Opponent,
+            attr: Box::new(QuantityRef::PlayerCounter {
+                kind: crate::types::player::PlayerCounterKind::Poison,
+                scope: crate::types::ability::CountScope::ScopedPlayer,
+            }),
+            comparator: Comparator::GE,
+            value: Box::new(QuantityExpr::Fixed { value: 3 }),
+        }
+    }
+
+    /// CR 115.1 + CR 122.1f: a player-attribute opponent population seats
+    /// only the opponents meeting the attribute; the controller is never seated.
+    #[test]
+    fn per_opponent_attribute_fanout_seats_only_matching_opponents() {
+        let mut state = GameState::new(FormatConfig::standard(), 3, 42);
+        state.players[1].poison_counters = 3;
+        state.players[2].poison_counters = 2;
+        state.players[0].poison_counters = 5;
+        let opp_one_creature = create_creature(&mut state, PlayerId(1), CardId(2), "Opp One");
+        let _opp_two_creature = create_creature(&mut state, PlayerId(2), CardId(3), "Opp Two");
+        let mut ability = repeated_per_opponent_object_choice(
+            TargetFilter::Typed(TypedFilter::permanent()),
+            TargetChoiceTiming::Stack,
+        );
+        ability.repeat_for = Some(QuantityExpr::Ref {
+            qty: QuantityRef::PlayerCount {
+                filter: poisoned_opponent_population(),
+            },
+        });
+
+        let slots = build_target_slots(&state, &ability).expect("target slots should build");
+        assert_eq!(
+            slots.len(),
+            2,
+            "one header + object pair for the poisoned opponent"
+        );
+        assert_eq!(slots[0].legal_targets, vec![TargetRef::Player(PlayerId(1))]);
+        assert_eq!(
+            slots[1].legal_targets,
+            vec![TargetRef::Object(opp_one_creature)]
+        );
+    }
+
+    /// CR 601.2c: only a player-attribute Shape B population is fixed at
+    /// announcement; the bare Opponent Shape B and the Shape A populations keep
+    /// the live repeat count.
+    #[test]
+    fn per_player_target_fanout_fixes_population_only_for_attribute_population() {
+        let opponent_shape_b = repeated_per_opponent_object_choice(
+            TargetFilter::Typed(TypedFilter::permanent()),
+            TargetChoiceTiming::Stack,
+        );
+        assert_eq!(
+            per_player_target_fanout_population(&opponent_shape_b),
+            Some(&PlayerFilter::Opponent),
+            "reach guard: the Opponent fixture is a Shape B fanout"
+        );
+        assert!(!per_player_target_fanout_fixes_population(
+            &opponent_shape_b
+        ));
+
+        let mut attribute_shape_b = opponent_shape_b.clone();
+        attribute_shape_b.repeat_for = Some(QuantityExpr::Ref {
+            qty: QuantityRef::PlayerCount {
+                filter: poisoned_opponent_population(),
+            },
+        });
+        assert!(per_player_target_fanout_fixes_population(
+            &attribute_shape_b
+        ));
+
+        let mut shape_a = per_opponent_gain_control_ability();
+        shape_a.target_choice_timing = TargetChoiceTiming::Stack;
+        assert_eq!(
+            per_player_target_fanout_population(&shape_a),
+            Some(&PlayerFilter::Opponent)
+        );
+        assert!(!per_player_target_fanout_fixes_population(&shape_a));
     }
 
     /// CR 109.4 + CR 608.2c: the `Choose` lowering stores the anaphoric "that
