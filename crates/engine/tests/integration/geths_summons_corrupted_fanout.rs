@@ -17,6 +17,7 @@ use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::zones::move_to_zone;
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
+use engine::types::events::GameEvent;
 use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
 use engine::types::mana::{ManaCost, ManaCostShard, ManaType, ManaUnit};
@@ -79,21 +80,24 @@ fn board(p1_poison: u32, p2_poison: u32) -> Board {
 
 /// What the caster was asked while announcing targets.
 struct Announcement {
-    /// The fanout seats, in prompt order. A fanout under another instruction
-    /// publishes its pinned seat step (the seat's one legal player); it is not
-    /// a target (CR 115.10a).
+    /// The fanout seats the engine announced (CR 115.10a), read at each
+    /// object prompt from the binder answer just before it.
     seats: Vec<PlayerId>,
+    /// Seat steps the caster was shown (a prompt offering exactly one player).
+    published_binders: Vec<PlayerId>,
     /// Each object-target prompt's offered targets, in order.
     object_prompts: Vec<Vec<TargetRef>>,
+    /// Every event the announcement emitted.
+    events: Vec<GameEvent>,
 }
 
-/// Cast the spell, answering each seat step with its pinned player and each
-/// object prompt with the first of `wanted` it offers (or no target). Stops once
-/// the spell is on the stack with priority open.
+/// Cast the spell, answering any published seat step with its pinned player
+/// and each object prompt with the first of `wanted` it offers (or no target).
+/// Stops once the spell is on the stack with priority open.
 fn cast_choosing(board: &mut Board, wanted: &[ObjectId]) -> Announcement {
     let runner = &mut board.runner;
     let card_id = runner.state().objects[&board.spell].card_id;
-    runner
+    let cast = runner
         .act(GameAction::CastSpell {
             object_id: board.spell,
             card_id,
@@ -103,29 +107,35 @@ fn cast_choosing(board: &mut Board, wanted: &[ObjectId]) -> Announcement {
         .expect("cast Geth's Summons");
     let mut announcement = Announcement {
         seats: Vec::new(),
+        published_binders: Vec::new(),
         object_prompts: Vec::new(),
+        events: cast.events,
     };
     for _ in 0..16 {
         match runner.state().waiting_for.clone() {
             WaitingFor::TargetSelection { selection, .. } => {
                 let offered = selection.current_legal_targets.clone();
                 let pick = if let [TargetRef::Player(seat)] = offered.as_slice() {
-                    announcement.seats.push(*seat);
+                    announcement.published_binders.push(*seat);
                     Some(TargetRef::Player(*seat))
                 } else {
+                    if let Some(Some(TargetRef::Player(seat))) = selection.selected_slots.last() {
+                        announcement.seats.push(*seat);
+                    }
                     announcement.object_prompts.push(offered.clone());
                     wanted
                         .iter()
                         .map(|id| TargetRef::Object(*id))
                         .find(|target| offered.contains(target))
                 };
-                runner
+                let chosen = runner
                     .act(GameAction::ChooseTarget {
                         target: pick.clone(),
                     })
                     .unwrap_or_else(|error| {
                         panic!("ChooseTarget {pick:?} from {offered:?} rejected: {error:?}")
                     });
+                announcement.events.extend(chosen.events);
             }
             WaitingFor::Priority { .. } => {
                 assert!(
@@ -199,6 +209,27 @@ fn one_poisoned_opponent_returns_only_that_players_creature() {
         vec![TargetRef::Object(board.p1_card)],
         "P1's slot excludes P2's and P0's cards"
     );
+    assert!(
+        announced.published_binders.is_empty(),
+        "the engine announces the fixed seat (CR 115.10a)"
+    );
+    assert!(
+        announced.events.iter().any(|event| matches!(
+            event,
+            GameEvent::BecomesTarget { target: TargetRef::Object(id), .. } if *id == board.p1_card
+        )),
+        "P1's creature card becomes a target"
+    );
+    assert!(
+        !announced.events.iter().any(|event| matches!(
+            event,
+            GameEvent::BecomesTarget {
+                target: TargetRef::Player(_),
+                ..
+            }
+        )),
+        "a seat is not a target (CR 115.10a)"
+    );
     resolve(&mut board.runner);
     assert_returned_under_p0(&board.runner, board.mine, P0);
     assert_returned_under_p0(&board.runner, board.p1_card, P1);
@@ -213,6 +244,10 @@ fn two_poisoned_opponents_each_return_their_own_creature() {
     let wanted = [board.mine, board.p1_card, board.p2_card];
     let announced = cast_choosing(&mut board, &wanted);
     assert_eq!(announced.seats, vec![P1, P2], "APNAP order from the caster");
+    assert!(
+        announced.published_binders.is_empty(),
+        "the engine announces both fixed seats (CR 115.10a)"
+    );
     assert_eq!(
         announced.object_prompts.len(),
         3,
