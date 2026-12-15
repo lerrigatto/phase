@@ -17895,7 +17895,9 @@ mod tests {
     /// CR 608.2c + CR 111.1: a trailing for-each "create another one of those
     /// tokens" folds its count into one token batch (Wurmquake ruling: the
     /// remaining tokens enter at the same time); a following sibling keeps the
-    /// per-iteration loop.
+    /// per-iteration loop. The "draw a card" sibling is synthetic: no printed
+    /// card follows "create another one of those tokens" with another
+    /// instruction; the nearest printed card is Wurmquake.
     #[test]
     fn those_tokens_anaphor_folds_trailing_for_each_into_one_batch() {
         use super::resolve_those_tokens_anaphors;
@@ -17931,6 +17933,8 @@ mod tests {
 
     /// CR 601.2c + CR 115.1a: the announcement qualifier is peeled only from a
     /// declared-target opponent fanout (Geth's Summons); an untargeted body keeps it.
+    /// The untargeted "…, draw a card." case is synthetic: no printed card has
+    /// that shape; the nearest printed card is Geth's Summons.
     #[test]
     fn strip_target_fanout_announce_lock_requires_targeted_opponent_fanout() {
         use super::strip_target_fanout_announce_lock;
