@@ -5076,6 +5076,7 @@ fn quantity_ref_reads_zone(qty: &QuantityRef, zone: Zone) -> bool {
         | QuantityRef::StartingDeckSize { .. }
         | QuantityRef::TriggeringDiscoverValue
         | QuantityRef::TriggeringScryLookCount
+        | QuantityRef::PreventionDamageAmount { basis: _ }
         | QuantityRef::TriggeringScryBottomCount
         | QuantityRef::UnspentMana { .. }
         | QuantityRef::ControlledByEachPlayer { .. }
@@ -5535,6 +5536,7 @@ fn quantity_ref_reads_player_state(
         | QuantityRef::StartingDeckSize { .. }
         | QuantityRef::TriggeringDiscoverValue
         | QuantityRef::TriggeringScryLookCount
+        | QuantityRef::PreventionDamageAmount { basis: _ }
         | QuantityRef::TriggeringScryBottomCount
         | QuantityRef::CountersOn { .. }
         | QuantityRef::Variable { .. }
@@ -5780,9 +5782,9 @@ fn filter_prop_reads_player_state(
         | FilterProp::CardTypeCount { .. }
         | FilterProp::ManaSymbolCount { .. }
         | FilterProp::HasSupertype { .. }
-        | FilterProp::IsChosenCreatureType
+        | FilterProp::IsChosenCreatureType { .. }
         | FilterProp::MostPrevalentCreatureTypeIn { .. }
-        | FilterProp::IsChosenColor
+        | FilterProp::IsChosenColor { .. }
         | FilterProp::IsChosenCardType
         | FilterProp::MatchesLastChosenCardPredicate
         | FilterProp::HasSingleTarget
@@ -12585,6 +12587,7 @@ fn static_mode_needs_source_controller_anchor(mode: &crate::types::statics::Stat
         // Exhaustive: each new StaticMode must decide here whether its "you"
         // refers to the installing player (CR 109.5).
         StaticMode::Continuous
+        | StaticMode::DamagePreventionDisabled { combat_scope: _ }
         | StaticMode::DamageNotRemovedDuringCleanup
         | StaticMode::LethalDamageDeterminedByPower
         | StaticMode::CantAttack
@@ -12787,10 +12790,14 @@ fn target_filter_controller_is_relative(filter: &TargetFilter) -> bool {
 fn target_filter_uses_chosen_color(filter: &TargetFilter) -> bool {
     use crate::types::ability::FilterProp;
     match filter {
-        TargetFilter::Typed(tf) => tf
-            .properties
-            .iter()
-            .any(|p| matches!(p, FilterProp::IsChosenColor)),
+        TargetFilter::Typed(tf) => tf.properties.iter().any(|p| {
+            matches!(
+                p,
+                FilterProp::IsChosenColor {
+                    chosen_by: crate::types::ability::ChosenColorBy::Source
+                }
+            )
+        }),
         TargetFilter::Or { filters } | TargetFilter::And { filters } => {
             filters.iter().any(target_filter_uses_chosen_color)
         }
@@ -12829,9 +12836,14 @@ fn resolve_chosen_color_in_filter(
     match filter {
         TargetFilter::Typed(tf) => {
             let mut resolved = tf.clone();
-            resolved
-                .properties
-                .retain(|p| !matches!(p, FilterProp::IsChosenColor));
+            resolved.properties.retain(|p| {
+                !matches!(
+                    p,
+                    FilterProp::IsChosenColor {
+                        chosen_by: crate::types::ability::ChosenColorBy::Source
+                    }
+                )
+            });
             if let Some(color) = chosen_color {
                 resolved.properties.push(FilterProp::HasColor { color });
             }
@@ -31490,7 +31502,7 @@ mod tests {
             ),
             (
                 TargetFilter::Typed(
-                    TypedFilter::creature().properties(vec![FilterProp::IsChosenCreatureType]),
+                    TypedFilter::creature().properties(vec![FilterProp::CHOSEN_CREATURE_TYPE]),
                 ),
                 true,
             ),
