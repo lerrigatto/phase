@@ -28,7 +28,6 @@
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
-use engine::types::counter::CounterType;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
@@ -131,26 +130,6 @@ fn becomes_target_player(events: &[GameEvent]) -> bool {
     })
 }
 
-/// P9 (observe only, no assertion): page counters on `card` and on each
-/// player after Tasha's +1 resolves.
-fn observe_page_counters(runner: &GameRunner, label: &str, card: ObjectId) {
-    let page = CounterType::Generic("page".to_string());
-    let on_card = runner.state().objects[&card]
-        .counters
-        .get(&page)
-        .copied()
-        .unwrap_or(0);
-    let on_players: Vec<_> = runner
-        .state()
-        .players
-        .iter()
-        .map(|player| (player.id, player.player_counters.clone()))
-        .collect();
-    eprintln!(
-        "P9 {label}: page counters on {card:?} = {on_card}; player counters = {on_players:?}"
-    );
-}
-
 struct TashaBoard {
     runner: GameRunner,
     tasha: ObjectId,
@@ -226,7 +205,6 @@ fn tasha_plus_one_announces_the_opponent_seat_and_exiles_its_instant() {
     assert_eq!(state.players[P0.0 as usize].hand.len(), hand_before + 1);
     assert_eq!(state.objects[&board.tasha].loyalty, Some(5));
     assert!(state.stack.is_empty());
-    observe_page_counters(&board.runner, "one seat", board.p1_instant);
 }
 
 /// T1 multi-seat: both opponents' seats are announced by the engine, in APNAP
@@ -267,8 +245,6 @@ fn tasha_plus_one_announces_every_opponent_seat() {
     let state = board.runner.state();
     assert_eq!(state.objects[&board.p1_instant].zone, Zone::Exile);
     assert_eq!(state.objects[&p2_instant].zone, Zone::Exile);
-    observe_page_counters(&board.runner, "two seats, P1", board.p1_instant);
-    observe_page_counters(&board.runner, "two seats, P2", p2_instant);
 }
 
 /// M1: unkicked Mega Flare announces P1's seat itself; the controller's first

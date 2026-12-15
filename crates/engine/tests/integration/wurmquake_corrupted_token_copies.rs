@@ -14,6 +14,7 @@
 //! the mana spent is ten, so every Wurm is 10/10 (CR 702.34a).
 
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
+use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
 use engine::types::game_state::{CastPaymentMode, CastingVariant, GameState, WaitingFor};
 use engine::types::identifiers::ObjectId;
@@ -37,7 +38,21 @@ fn add_mana(runner: &mut GameRunner, mana: ManaType, count: usize) {
 
 /// Three players; Wurmquake in P0's hand (or graveyard), opponents poisoned as given.
 fn board(zone: Zone, p1_poison: u32, p2_poison: u32) -> (GameRunner, ObjectId) {
-    let mut scenario = GameScenario::new_n_player(3, 42);
+    board_with(
+        GameScenario::new_n_player(3, 42),
+        zone,
+        p1_poison,
+        p2_poison,
+    )
+}
+
+/// `board` on a scenario that may already hold other permanents.
+fn board_with(
+    mut scenario: GameScenario,
+    zone: Zone,
+    p1_poison: u32,
+    p2_poison: u32,
+) -> (GameRunner, ObjectId) {
     scenario.at_phase(Phase::PreCombatMain);
     let mut builder = if zone == Zone::Graveyard {
         scenario.add_spell_to_graveyard(P0, "Wurmquake", false)
@@ -149,6 +164,35 @@ fn poison_gained_before_resolution_is_counted() {
     runner.state_mut().players[P1.0 as usize].poison_counters = 3;
     resolve(&mut runner);
     assert_wurms(runner.state(), 2, 6);
+}
+
+/// W5 — ruling: the tokens created for the poisoned opponents enter at the same
+/// time, as one creation event. CR 614.1a + CR 614.5: Peregrin Took's replacement
+/// ("If one or more tokens would be created under your control, those tokens
+/// plus an additional Food token are created instead.") applies once to each
+/// creation event, so two poisoned opponents yield three Wurms but only two
+/// Food: one with the first Wurm, one with the remaining batch. Creating the
+/// remaining Wurms one at a time would yield three Food.
+#[test]
+fn remaining_wurms_are_one_creation_event() {
+    let db = crate::support::shared_card_db().expect("integration card fixture must load");
+    let mut scenario = GameScenario::new_n_player(3, 42);
+    scenario.add_real_card(P0, "Peregrin Took", Zone::Battlefield, db);
+    let (mut runner, spell) = board_with(scenario, Zone::Hand, 3, 3);
+    cast_from_hand(&mut runner, spell);
+    resolve(&mut runner);
+
+    let state = runner.state();
+    assert_wurms(state, 3, 6);
+    let food = state
+        .battlefield
+        .iter()
+        .filter(|id| {
+            let obj = &state.objects[id];
+            obj.is_token && obj.name == "Food" && obj.controller == P0
+        })
+        .count();
+    assert_eq!(food, 2, "one Food per creation event");
 }
 
 /// W4: flashback spends ten mana, so every Wurm is 10/10; Wurmquake is exiled.

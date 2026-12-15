@@ -13465,7 +13465,10 @@ fn assign_targets_recursive(
 /// (unlisted trailing seats are declined) or a compacted completion from
 /// [`assign_target_completion_in_chain`], which drops every declined `None`,
 /// mid-vector ones included. Coin chains never reach here: they are assigned
-/// slot-wise against the announced groups.
+/// slot-wise against the announced groups. Residual: in a compacted completion,
+/// a declined object on the last seat followed by a later node's declared object
+/// target is ambiguous (the next node's Object reads as this seat's answer); no
+/// printed card has a nested fanout followed by a targeted instruction.
 fn assign_per_player_fanout_targets(
     state: &GameState,
     ability: &mut ResolvedAbility,
@@ -13478,8 +13481,13 @@ fn assign_per_player_fanout_targets(
     };
     for (seat, _) in per_player_fanout_seat_pools(state, ability, &object_filter) {
         let Some(binder) = targets.get(*next_target) else {
-            // The remaining seats are unlisted, so declined.
-            break;
+            if ability.targeting_is_optional() {
+                // The remaining seats are unlisted, so declined.
+                break;
+            }
+            return Err(EngineError::InvalidAction(
+                "Missing required target".to_string(),
+            ));
         };
         if *binder != TargetRef::Player(seat) {
             return Err(announced_partition_mismatch());
@@ -27613,6 +27621,46 @@ mod tests {
                 &result,
                 Err(EngineError::InvalidAction(message))
                     if *message == "Target selection does not match the announced target slots"
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// CR 601.2c: when the fanout's object targets are required, a bulk list
+    /// that leaves a seat unlisted is refused rather than read as a decline.
+    #[test]
+    fn nested_fanout_positional_assignment_refuses_an_unlisted_required_seat() {
+        let (state, mine, c1, c2) = nested_fanout_board(false);
+        assert!(c2.is_some(), "reach: P2 controls a legal object");
+        let mut chain = root_with_nested_per_opponent_fanout();
+        let fanout = chain
+            .sub_ability
+            .as_deref_mut()
+            .expect("the fanout is the sub");
+        fanout.multi_target = Some(MultiTargetSpec::bounded(
+            1,
+            QuantityExpr::Fixed { value: 1 },
+        ));
+        assert!(
+            !fanout.targeting_is_optional(),
+            "reach: the fanout is required"
+        );
+        assert!(per_player_target_fanout_population(fanout).is_some());
+
+        let result = assign_targets_in_chain(
+            &state,
+            &mut chain,
+            &[
+                TargetRef::Object(mine),
+                TargetRef::Player(PlayerId(1)),
+                TargetRef::Object(c1),
+            ],
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(EngineError::InvalidAction(message)) if *message == "Missing required target"
             ),
             "{result:?}"
         );
