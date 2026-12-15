@@ -10305,7 +10305,7 @@ pub(crate) fn per_player_fanout_retarget_options(
 /// each seat's object pool. An "up to one" seat with no legal object announces
 /// nothing. Slots, specs and both assigners read this one list.
 ///
-/// CR 115.1 + CR 603.3d: omitting both the player slot and the object slot of
+/// CR 115.1 + CR 115.6: omitting both the player slot and the object slot of
 /// an "up to one" seat with no legal target avoids presenting the player with
 /// an empty selection step they cannot act on, and keeps specs and slots in
 /// lockstep.

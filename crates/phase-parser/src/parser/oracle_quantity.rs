@@ -1874,7 +1874,7 @@ fn parse_player_population(input: &str) -> OracleResult<'_, PlayerRelation> {
     .parse(input)
 }
 
-/// CR 122.1 + CR 122.1f + CR 122.2: "who have/has N or more <kind> counters" or
+/// CR 122.1 + CR 122.1f: "who have/has N or more <kind> counters" or
 /// "with N or more <kind> counters" → the candidate's named player-counter total.
 /// Delegates kind recognition to the shared `parse_player_counter_kind` grammar so
 /// poison / rad / experience / ticket are all covered.
