@@ -497,7 +497,7 @@ pub fn matches_player_scope(
 
 /// CR 603.2: whether `scope` names a player through the trigger event — the
 /// scopes whose [`matches_player_scope_in_trigger_context`] arm reads the
-/// trigger event, directly, through an `AllExcept` / `AnyOf` member, or through
+/// trigger event, directly, through an `AllExcept` / `AnyOf` / `AllOf` member, or through
 /// the object filter or quantity a `ControlsCount` / `PlayerAttribute`
 /// comparison nests (Oath of Druids: "more creatures than they do").
 /// Exhaustive so a new trigger-relative scope has to be classified here.
