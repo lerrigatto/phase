@@ -11,6 +11,7 @@
 //! won't change if that creature's controller later gets more poison counters
 //! or if another player takes control of it later in the same turn."
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
@@ -43,7 +44,7 @@ fn set_poison(runner: &mut GameRunner, player: PlayerId, count: u32) {
 /// Effective power and toughness after the layer system ran during `apply`.
 fn pt(runner: &GameRunner, id: ObjectId) -> (Option<i32>, Option<i32>) {
     let obj = &runner.state().objects[&id];
-    (obj.power, obj.toughness)
+    (obj.power(Reader::Outside), obj.toughness(Reader::Outside))
 }
 
 fn controller(runner: &GameRunner, id: ObjectId) -> PlayerId {
