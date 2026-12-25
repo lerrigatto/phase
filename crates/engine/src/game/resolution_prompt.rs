@@ -647,7 +647,12 @@ pub(crate) fn prevention_rider_choice_rank(
     let quantity = |expr| {
         crate::game::quantity::resolve_quantity_with_targets(state, expr, rider).max(0) as u32
     };
-    crate::game::quantity::with_replacement_action_scope(Some(amount), || match &rider.effect {
+    // CR 615.5: the aggregate owns both quantities for these fully prevented portions.
+    let scope = crate::types::game_state::ReplacementActionScope {
+        amount: Some(amount),
+        damage_offered: Some(amount),
+    };
+    crate::game::quantity::with_captured_replacement_action(scope, || match &rider.effect {
         Effect::PutCounter { .. } => {
             for addition in effects::counters::resolved_counter_additions(state, rider) {
                 let PendingCounterAddition::Object {
@@ -656,6 +661,7 @@ pub(crate) fn prevention_rider_choice_rank(
                     counter_type,
                     count,
                     cause,
+                    ability_tag,
                 } = addition
                 else {
                     continue;
@@ -669,6 +675,8 @@ pub(crate) fn prevention_rider_choice_rank(
                                 object_id,
                                 counter_type,
                                 cause,
+                                // CR 702.43a: the probe mirrors the resolver's placement, keyword origin included.
+                                ability_tag,
                             },
                             count,
                             applied: Default::default(),
@@ -799,6 +807,7 @@ pub(crate) fn node_names_choice(a: &ResolvedAbility) -> bool {
         coin_branches: _, // CR 705.1 + CR 601.2c: announced outcome carriers, classified by chain_offers_choice
         // ---- choice-bearing: folded into the verdict below ----
         optional,
+        printed_clause: _,
         accepted_counter_placement: _, // records an answered choice
         optional_player: _, // selects the optional actor; `optional` already records the choice
         optional_for,
@@ -1002,6 +1011,7 @@ pub(crate) struct BoardAxes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{
         AbilityCost, AbilityDefinition, AbilityKind, EffectScope, ModalChoice, OpponentMayScope,
@@ -1131,7 +1141,12 @@ mod tests {
             counters: state
                 .objects
                 .values()
-                .map(|o| o.counters.values().map(|n| i64::from(*n)).sum::<i64>())
+                .map(|o| {
+                    o.counters(Reader::Outside)
+                        .values()
+                        .map(|n| i64::from(*n))
+                        .sum::<i64>()
+                })
                 .sum(),
             battlefield: state.battlefield.len() as i64,
             cards_drawn: state
@@ -1805,6 +1820,7 @@ mod tests {
                         object_id: victim,
                         counter_type: CounterType::Plus1Plus1,
                         cause: CounterCause::Other,
+                        ability_tag: None,
                     },
                     count,
                     applied: Default::default(),
@@ -2015,6 +2031,7 @@ mod tests {
         push("optional_targeting", &|a| a.optional_targeting = true);
         push("unless_pay", &|a| {
             a.unless_pay = Some(UnlessPayModifier {
+                kind: Default::default(),
                 cost: AbilityCost::Tap,
                 payer: TargetFilter::Controller,
             })

@@ -15,6 +15,7 @@ import {
 } from "../../animation/unplayableCard.ts";
 import { GAME_Z, GAME_Z_LAYER } from "../../constants/ui.ts";
 import { CARD_RETURN_TRANSITION, RETURN_SETTLE_FALLBACK_MS, settleWhenDone } from "../../hooks/useCardGesture.ts";
+import { useFlightVeil } from "../../hooks/useFlightVeil.ts";
 import { HAND_PLAY_THRESHOLD_PX } from "../../game/cardGesture/release.ts";
 import type { GameObject } from "../../adapter/types.ts";
 import { useGameStore } from "../../stores/gameStore.ts";
@@ -55,9 +56,10 @@ export function MobileHeldHandCard({ gesture, object, stormCopyCount }: MobileHe
   const returning = gesture?.phase === "return";
   const origin = gesture?.sourceOrigin;
   const objectId = gesture?.objectId;
+  const flightHidden = useFlightVeil(objectId ?? 0, "hand");
   const refused = returning && gesture.refused === true;
   const animatedRefusal = refused && carry.enabled && gesture.completeReturn !== undefined;
-  const { begin, sample, release } = carry;
+  const { begin, sample, release, reset } = carry;
 
   useLayoutEffect(() => {
     if (!held || !origin || objectId == null) return;
@@ -78,8 +80,11 @@ export function MobileHeldHandCard({ gesture, object, stormCopyCount }: MobileHe
   }, [dragging, gesture, held, overlayRef, sample]);
 
   useLayoutEffect(() => {
-    if (!held && !animatedRefusal) release();
-  }, [animatedRefusal, held, release]);
+    if (held || animatedRefusal) return;
+    // Only a return draws the card after it is let go.
+    if (returning) release();
+    else reset();
+  }, [animatedRefusal, held, release, reset, returning]);
 
   useLayoutEffect(() => {
     if (gesture?.phase !== "return") return;
@@ -175,11 +180,13 @@ export function MobileHeldHandCard({ gesture, object, stormCopyCount }: MobileHe
         top: sourceOrigin.top + gesture.offsetY,
         transformOrigin: "50% 50%",
         width: sourceOrigin.width,
+        visibility: flightHidden ? "hidden" : undefined,
       }}
       initial={carry.enabled ? { opacity: 0 } : false}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.12 * animationSpeedMultiplier, ease: [0.22, 1, 0.36, 1] }}
       data-mobile-held-card
+      data-held-hand-card={object.id}
       data-mobile-held-card-motion={carry.enabled ? "velocity" : undefined}
       data-mobile-held-card-state={
         refused ? "refused" : gesture.castReady ? "cast-ready" : gesture.playable ? "playable" : "held"

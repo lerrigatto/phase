@@ -682,6 +682,7 @@ fn resolve_choose_any_number(
     // cleared automatically when each card changes zone during the choice's
     // resolution (CR 400.7, `zones::move_*` clears `revealed_cards`).
     state.set_waiting_for(WaitingFor::DigChoice {
+        mode: crate::types::game_state::DigChoiceMode::Select,
         player: ability.controller,
         library_owner: revealing_player,
         cards: revealed,
@@ -703,6 +704,7 @@ fn resolve_choose_any_number(
         second_keep: None,
         prior_kept: vec![],
         constraint: None,
+        explore_completion: None,
     });
 
     events.push(GameEvent::EffectResolved {
@@ -856,6 +858,7 @@ fn library_bottom_requests_in_random_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::object_reads::Reader;
     use crate::game::zones::create_object;
     use crate::types::ability::{
         AbilityDefinition, AbilityKind, ReplacementDefinition, TargetFilter,
@@ -1355,7 +1358,7 @@ mod tests {
         {
             let obj = state.objects.get_mut(&walker).unwrap();
             obj.card_types.core_types.push(CoreType::Planeswalker);
-            obj.loyalty = Some(4);
+            obj.set_loyalty(Some(4));
             obj.base_loyalty = Some(4);
         }
 
@@ -1377,7 +1380,7 @@ mod tests {
         );
         assert_eq!(
             state.objects[&walker]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Loyalty)
                 .copied(),
             Some(4),
@@ -1837,7 +1840,7 @@ mod tests {
         {
             let obj = state.objects.get_mut(&walker).unwrap();
             obj.card_types.core_types.push(CoreType::Planeswalker);
-            obj.loyalty = Some(5);
+            obj.set_loyalty(Some(5));
             obj.base_loyalty = Some(5);
         }
 
@@ -1881,7 +1884,7 @@ mod tests {
         );
         assert_eq!(
             state.objects[&walker]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Loyalty)
                 .copied(),
             Some(5),
@@ -2247,7 +2250,7 @@ mod tests {
         assert!(state.battlefield.contains(&jammer));
         assert_eq!(
             state.objects[&jammer]
-                .counters
+                .counters(Reader::Outside)
                 .get(&crate::types::counter::CounterType::Plus1Plus1)
                 .copied(),
             Some(kept)

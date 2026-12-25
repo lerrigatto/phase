@@ -7,6 +7,62 @@ thread_local! {
     static PT_PUBLICATION_SCANS: Cell<u64> = const { Cell::new(0) };
     static PASS_TURN_RESPONSE_PROBES: Cell<u64> = const { Cell::new(0) };
     static PASS_AUTHORIZATION_EVALUATIONS: Cell<u64> = const { Cell::new(0) };
+    static UNTAP_WITNESS_ROOT_SCOPE_ENTRIES: Cell<u64> = const { Cell::new(0) };
+    static UNTAP_WITNESS_SCOPE_WORK_REQUESTED: Cell<u64> = const { Cell::new(0) };
+    static UNTAP_WITNESS_SCOPE_WORK_SPENT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// CR 601.2g: count a top-level shared untap-witness budget/memo scope entry.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_untap_witness_root_scope_entry() {
+    UNTAP_WITNESS_ROOT_SCOPE_ENTRIES.with(|count| count.set(count.get() + 1));
+}
+
+/// CR 601.2g: top-level untap-witness scopes entered on this thread.
+#[cfg(feature = "test-support")]
+pub fn untap_witness_root_scope_entries() -> u64 {
+    UNTAP_WITNESS_ROOT_SCOPE_ENTRIES.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_untap_witness_root_scope_entries() {
+    UNTAP_WITNESS_ROOT_SCOPE_ENTRIES.with(|count| count.set(0));
+}
+
+/// CR 601.2g: count witness work attempted against the shared scope budget,
+/// including charges rejected for exceeding the remaining allowance.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_untap_witness_scope_work_requested(work: usize) {
+    UNTAP_WITNESS_SCOPE_WORK_REQUESTED
+        .with(|count| count.set(count.get().saturating_add(work as u64)));
+}
+
+/// CR 601.2g: witness work requested of shared scopes on this thread.
+#[cfg(feature = "test-support")]
+pub fn untap_witness_scope_work_requested() -> u64 {
+    UNTAP_WITNESS_SCOPE_WORK_REQUESTED.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_untap_witness_scope_work_requested() {
+    UNTAP_WITNESS_SCOPE_WORK_REQUESTED.with(|count| count.set(0));
+}
+
+/// CR 601.2g: count witness work actually charged to the shared scope budget.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_untap_witness_scope_work(work: usize) {
+    UNTAP_WITNESS_SCOPE_WORK_SPENT.with(|count| count.set(count.get().saturating_add(work as u64)));
+}
+
+/// CR 601.2g: witness work charged to shared scopes on this thread.
+#[cfg(feature = "test-support")]
+pub fn untap_witness_scope_work_spent() -> u64 {
+    UNTAP_WITNESS_SCOPE_WORK_SPENT.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+pub fn reset_untap_witness_scope_work_spent() {
+    UNTAP_WITNESS_SCOPE_WORK_SPENT.with(|count| count.set(0));
 }
 
 #[cfg(feature = "test-support")]
@@ -67,6 +123,21 @@ pub(crate) fn record_blocker_requirement_search_node() {
 #[cfg(feature = "test-support")]
 pub fn blocker_requirement_search_nodes() -> u64 {
     BLOCKER_REQUIREMENT_SEARCH_NODES.with(Cell::get)
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static BLOCK_COMPLETION_MEMO_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_completion_memo_hit() {
+    BLOCK_COMPLETION_MEMO_HITS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(feature = "test-support")]
+pub fn block_completion_memo_hits() -> u64 {
+    BLOCK_COMPLETION_MEMO_HITS.with(Cell::get)
 }
 
 #[cfg(feature = "test-support")]
@@ -199,6 +270,37 @@ pub struct PerfCounterSnapshot {
     pub legend_rule_mode_gate_scans: u64,
     pub sba_battlefield_snapshot_builds: u64,
     pub sba_empty_battlefield_short_circuits: u64,
+    /// CR 509.1a: sets of attackers generated for a blocker, one at a time, by
+    /// the searches that try whole declarations. A blocker that can block any
+    /// number of N attackers has 2^N, so a search must stop well before them all.
+    pub block_declaration_subset_choices_built: u64,
+    /// CR 805.10d (R3-F6): constraint builds by the teammate lookahead.
+    /// Unlike the cumulative counter above, this fires only at the
+    /// lookahead's own build site, so a probe-hit regression pins to
+    /// zero exactly instead of hiding inside ambient team-maximum
+    /// and prompt builds.
+    pub block_lookahead_constraint_builds: u64,
+    /// CR 805.10d (R3-F5): teammate-lookahead searches that exhausted
+    /// the shared budget without exhibiting a completion. Lets tests
+    /// observe exhaustion distinctly from a completed miss (both deny
+    /// the deferral; only the latter claims no completion exists).
+    /// Also fires when a requirement search (CR 509.1c) spends its step
+    /// budget and when a team-maximum fresh or after search runs out of
+    /// solver steps; both fail open, so every unexplored-space verdict is
+    /// counted.
+    pub block_completion_search_exhaustions: u64,
+    /// CR 509.1c + CR 805.10d: a team-maximum check accepted a declaration it
+    /// could not prove keeps the team's maximum: the fresh search ran out of
+    /// solver steps, or the after-search ran out short of the fresh lower
+    /// bound. A legal block is never refused on unproven value, so each such
+    /// acceptance is counted instead of silent.
+    pub block_team_maximum_unproven: u64,
+    /// CR 509.1c + CR 805.10d: a shared-team block declaration refused by the
+    /// production validator was accepted because it exactly matched the
+    /// engine's recomputed last-resort offer and passed the hard-rules
+    /// validator. This is the one acceptance not proven to preserve the team
+    /// requirement maximum.
+    pub block_last_resort_offer_accepted: u64,
 }
 
 /// Work at the copy-entry view seam, separate from AI baseline counters.
@@ -862,6 +964,11 @@ thread_local! {
         legend_rule_mode_gate_scans: 0,
         sba_battlefield_snapshot_builds: 0,
         sba_empty_battlefield_short_circuits: 0,
+        block_declaration_subset_choices_built: 0,
+        block_lookahead_constraint_builds: 0,
+        block_completion_search_exhaustions: 0,
+        block_team_maximum_unproven: 0,
+        block_last_resort_offer_accepted: 0,
     }) };
     #[cfg(feature = "test-support")]
     static HOMOGENEOUS_TARGET_WALK_CACHE_COUNTERS: Cell<HomogeneousTargetWalkCacheCounters> = const {
@@ -1107,6 +1214,37 @@ fn with_mut(f: impl FnOnce(&mut PerfCounterSnapshot)) {
 
 pub fn record_state_clone_for_legality() {
     with_mut(|s| s.state_clone_for_legality += 1);
+}
+
+#[cfg(feature = "test-support")]
+pub fn record_block_declaration_subset_choices_built(count: u64) {
+    with_mut(|s| s.block_declaration_subset_choices_built += count);
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_lookahead_constraint_build() {
+    with_mut(|s| s.block_lookahead_constraint_builds += 1);
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_completion_search_exhaustion() {
+    with_mut(|s| s.block_completion_search_exhaustions += 1);
+}
+
+/// CR 509.1c + CR 805.10d: one declaration was accepted without proof that it
+/// keeps the team's requirement maximum. See the `block_team_maximum_unproven`
+/// snapshot field.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_team_maximum_unproven() {
+    with_mut(|s| s.block_team_maximum_unproven += 1);
+}
+
+/// CR 509.1c + CR 805.10d: one declaration was accepted as the engine's own
+/// recomputed last-resort offer. See the `block_last_resort_offer_accepted`
+/// snapshot field.
+#[cfg(feature = "test-support")]
+pub(crate) fn record_block_last_resort_offer_accepted() {
+    with_mut(|s| s.block_last_resort_offer_accepted += 1);
 }
 
 #[cfg(feature = "test-support")]
@@ -2097,6 +2235,12 @@ pub fn reset() {
     reset_prior_target_binding_counters();
     #[cfg(feature = "test-support")]
     reset_declared_life_charge_counters();
+    #[cfg(feature = "test-support")]
+    reset_untap_witness_root_scope_entries();
+    #[cfg(feature = "test-support")]
+    reset_untap_witness_scope_work_requested();
+    #[cfg(feature = "test-support")]
+    reset_untap_witness_scope_work_spent();
     #[cfg(feature = "test-support")]
     SELECTION_COMBINATION_COUNTERS
         .with(|counters| counters.set(SelectionCombinationCounters::default()));

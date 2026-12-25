@@ -1,5 +1,6 @@
 use crate::analysis::repetition_delta::{position_eq, tally_members, JournalLengths};
 use crate::game::game_object::ObjectIncarnationRefExt;
+use crate::game::object_reads::Reader;
 use crate::game::period_batch::{apply_slice_settling, with_tally};
 use crate::types::ability::{
     cost_paid_object_snapshot_ids_eq, AbilityKind, ContinuousEffectOnset, ContinuousModification,
@@ -96,6 +97,10 @@ pub(super) fn finish_resolving_stack_entry(
     disposition: super::lifecycle::DelayedTerminalDisposition,
 ) {
     let entry = state.resolving_stack_entry.take();
+    state.arranged_libraries_this_resolution = Default::default();
+    if entry.is_some() {
+        super::effects::choose::clear_player_quality_choices(state, None);
+    }
     let firing = state.resolving_trigger_firing.take();
     // CR 608.2n: an owed final part belongs to this carrier and ends with it.
     state.resolving_spell_final_part = None;
@@ -108,6 +113,11 @@ pub(super) fn finish_resolving_stack_entry(
     // occurrence, including ones parked across replacement choices.
     state.return_result_frames.clear();
     state.active_return_result_occurrence = None;
+    // CR 706.4 + CR 608.2c: the die results end with the resolution that rolled
+    // them, including one that paused for a replacement or copy choice.
+    state.die_results_this_resolution.clear();
+    // CR 705.2 + CR 608.2c: so do the coin-flip results.
+    state.coin_flips_this_resolution.clear();
     // CR 701.20a + CR 608.2n: a reveal-caused triggered ability keeps its card
     // revealed until it leaves the stack, which a resolving ability does only
     // as the final part of its resolution — after any pause for a choice, not
@@ -208,9 +218,23 @@ pub(super) fn abandon_active_resolution_carrier(
                 .expect("the checked ChangeZone owner is the active frame");
         }
     }
-    let _ = state
-        .clear_active_ability_continuation()
-        .expect("resolution abandonment cannot clear a buried ability continuation");
+    // CR 800.4a: so does the copy-token instruction whose token asked the abandoned
+    // as-enters question (CR 614.12a).
+    if state.active_copy_token().is_some() {
+        let _ = state
+            .take_active_copy_token()
+            .expect("the checked CopyToken owner is the active frame");
+    }
+    if state.active_coin_flip_frame().is_none() {
+        let _ = state
+            .clear_active_ability_continuation()
+            .expect("resolution abandonment cannot clear a buried ability continuation");
+    }
+    // CR 608.2c: a coin-flip run parked beneath the abandoned branch, and the
+    // instructions after that run, are the same resolution.
+    while let Ok(Some(_)) = state.take_active_coin_flip_frame() {
+        let _ = state.clear_active_ability_continuation();
+    }
     let owed_spell = spell_awaiting_final_part(state).is_some().then(|| {
         (
             state.resolving_stack_entry.take(),
@@ -351,6 +375,11 @@ pub(crate) fn push_copy_to_stack(
     copied_trigger_firing: Option<TriggerFiring>,
     events: &mut Vec<GameEvent>,
 ) {
+    // CR 707.10: all three copies are new stack objects, even when
+    // the ability retains its original source and definition occurrence.
+    if let Some(ability) = entry.ability_mut() {
+        ability.clear_printed_clauses();
+    }
     // CR 707.10: Copying a spell on the stack is not casting it. A copied
     // carrier must not inherit the original spell's cast coordinate.
     if matches!(entry.kind, StackEntryKind::Spell { .. }) {
@@ -909,9 +938,11 @@ pub(crate) fn record_departed_stack_spell(state: &mut GameState, entry: &StackEn
         return;
     }
     let incarnation = obj.incarnation;
+    let mut object = Box::new(obj.clone());
+    super::effects::copy_spell::materialize_spell_copy_values(state, &mut object);
     let record = DepartedStackSpell {
         entry: entry.clone(),
-        object: Box::new(obj.clone()),
+        object,
     };
     state
         .departed_stack_spells
@@ -1289,6 +1320,7 @@ pub(super) fn restore_alternative_spell_face_before_zone_delivery(
         object_id,
         Vec::new(),
         super::zones::ExitLkiScope::Latest,
+        None,
     );
     restore_alternative_spell_normal_face(state, object_id, casting_variant);
 }
@@ -1435,10 +1467,21 @@ fn finish_spell_stack_exit(
     // AdventureCreature permission: the player who exiled it may play the card
     // from exile (the engine grants the owner; see the variant doc) — cast its
     // permanent face, or play a land face as a land (CR 116.2a).
+    // A Vengeance spell (Dark Tutor) states only "Then exile it." — it has no
+    // Comprehensive Rules entry, so the Adventure follow-on cast (CR 715.3d,
+    // which names "a spell that was cast as an Adventure") isn't granted.
     if casting_variant == CastingVariant::Adventure {
         if let Some(obj) = state.objects.get_mut(&spell_id) {
-            obj.casting_permissions
-                .push(crate::types::ability::CastingPermission::AdventureCreature);
+            let vengeance = obj.back_face.as_ref().is_some_and(|face| {
+                face.card_types
+                    .subtypes
+                    .iter()
+                    .any(|subtype| subtype == "Vengeance")
+            });
+            if !vengeance {
+                obj.casting_permissions
+                    .push(crate::types::ability::CastingPermission::AdventureCreature);
+            }
         }
     }
     if casting_variant == CastingVariant::Omen {
@@ -2383,7 +2426,9 @@ fn resolved_spell_destination(
         // queued by `arm_rebound`.
         Zone::Exile
     } else if casting_variant == CastingVariant::Adventure {
-        // CR 715.3d: Adventure spell resolves → exile with casting permission.
+        // CR 715.3d: an Adventure spell is exiled as it resolves. A Vengeance spell
+        // (Dark Tutor) shares this destination for its printed "Then exile it." The
+        // follow-on casting permission is handled at stack exit.
         Zone::Exile
     } else if casting_variant == CastingVariant::Omen {
         // CR 720.3d: Omen spell resolves → shuffle into owner's library.
@@ -2877,6 +2922,11 @@ pub fn resolve_top(state: &mut GameState, events: &mut Vec<GameEvent>) -> u32 {
     // that stamped it, and never passes through here.
     state.last_effect_count = None;
     state.last_effect_counts_by_player.clear();
+    // CR 706.4 + CR 608.2c: the individual die results a roll instruction
+    // published are this resolution's; no other stack object may read them.
+    state.die_results_this_resolution.clear();
+    // CR 705.2 + CR 608.2c: likewise the coin-flip results.
+    state.coin_flips_this_resolution.clear();
 
     // CR 405.5: When all players pass in succession, the top object on the stack resolves.
     let Some(PoppedStackEntry {
@@ -4197,39 +4247,17 @@ fn finish_stack_resolution(
 
             // CR 702.185a: Warp — when a permanent cast via Warp resolves to the battlefield,
             // create a delayed trigger to exile it at end step with WarpExile permission.
-            // Only triggers on the initial Warp cast (CastingVariant::Warp), NOT on re-casts
-            // from exile (which use CastingVariant::Normal and stay permanently).
+            // Recasting through WarpExile does not pay the warp cost or schedule this trigger.
             if casting_variant == CastingVariant::Warp {
-                let has_warp = state.objects.get(&entry.id).is_some_and(|obj| {
-                    obj.keywords
-                        .iter()
-                        .any(|k| matches!(k, crate::types::keywords::Keyword::Warp(_)))
-                });
-                if has_warp {
-                    // CR 702.185a + CR 603.7d. Chooser: who controls the end-step exile
-                    // trigger for the PERMANENT this spell became.
-                    // KNOWN LIMITATION (CR 603.7d): a permanent rider. CR 400.7a carries a
-                    // spell-level control change onto the permanent, but the permanent's
-                    // controller can then change again independently, and the trigger
-                    // keeps this latched value either way — the same pre-existing defect
-                    // as dash/blitz below, on the permanent's control lineage rather than
-                    // the spell's.
-                    create_warp_delayed_trigger(state, entry.id, entry.controller, events);
-                }
-                // CR 702.185a + CR 400.7: stamp the per-object warp marker after
-                // `reset_for_battlefield_entry` cleared it, mirroring the Evoke /
-                // Impending / Suspend stamps below. Read by the target-scoped
-                // "if that creature was cast for its warp cost" rider (Full Bore)
-                // via `AbilityCondition::CastVariantPaid { subject: Target }`. The
-                // marker rides this incarnation only — a zone change makes a new
-                // object (CR 400.7) and re-casts from exile use
-                // `CastingVariant::Normal`, so the warp tag never persists past
-                // the cast turn's end-step exile.
-                stamp_cast_variant_paid(
-                    state,
-                    entry.id,
-                    crate::types::ability::CastVariantPaid::Warp,
-                );
+                // CR 702.185a + CR 603.7d. Chooser: who controls the end-step exile
+                // trigger for the PERMANENT this spell became.
+                // KNOWN LIMITATION (CR 603.7d): a permanent rider. CR 400.7a carries a
+                // spell-level control change onto the permanent, but the permanent's
+                // controller can then change again independently, and the trigger
+                // keeps this latched value either way — the same pre-existing defect
+                // as dash/blitz below, on the permanent's control lineage rather than
+                // the spell's.
+                apply_warp_cast_epilogue(state, entry.id, entry.controller, events);
             }
 
             // CR 702.190b: Sneak-cast permanent enters tapped (already seeded on
@@ -4741,20 +4769,66 @@ pub(super) fn report_mutate_merge(
     }
 }
 
+/// CR 702.171a + CR 307.5: Saddle requires an empty stack, so matching
+/// Saddle entries still on the stack can only share this activation.
+/// CR 702.171c + CR 707.10: the original activation is the only Saddle payment.
+/// When the engine reports the riders at resolution, clear them from the
+/// remaining entries. Each entry can still grant the designation.
+pub(super) fn consume_shared_saddle_payment(
+    state: &mut GameState,
+    source: ObjectIncarnationRef,
+    payers: &[ObjectId],
+) {
+    if payers.is_empty() {
+        return;
+    }
+    let pending: Vec<_> = state
+        .stack
+        .iter()
+        .filter_map(|entry| {
+            let StackEntryKind::KeywordAction {
+                action:
+                    KeywordAction::Saddle {
+                        source: other,
+                        paid_creature_ids,
+                    },
+            } = &entry.kind
+            else {
+                return None;
+            };
+            (*other == source && paid_creature_ids.as_slice() == payers).then_some(entry.id)
+        })
+        .collect();
+    for id in pending {
+        edit_stack_entry(state, id, |entry| {
+            let StackEntryKind::KeywordAction {
+                action:
+                    KeywordAction::Saddle {
+                        paid_creature_ids, ..
+                    },
+            } = &mut entry.kind
+            else {
+                unreachable!("matched a pending Saddle entry");
+            };
+            paid_creature_ids.clear();
+        })
+        .expect("editing the payment keeps the entry on the stack");
+    }
+}
+
 /// CR 113.3b + CR 113.7a: Resolve an activated keyword ability from the stack.
 ///
-/// The cost has already been paid at announcement. Resolution applies the
-/// keyword's effect against last-known information — if a participating
-/// object has left its expected zone between announcement and resolution,
-/// the effect is either skipped or applied using the snapshot carried on
-/// the `KeywordAction` payload (e.g. `Station::snapshot_power`). An equip
-/// whose one target is illegal doesn't resolve at all (CR 608.2b).
+/// CR 400.7 + CR 702.26b + CR 609.3: a missing or phased-out source
+/// cannot receive its own effect. Only Equip checks a target (CR 608.2b).
 fn resolve_keyword_action(
     state: &mut GameState,
     controller: PlayerId,
     action: KeywordAction,
     events: &mut Vec<GameEvent>,
 ) -> Option<StackResolutionOutcome> {
+    let source_controller = |source: ObjectIncarnationRef| {
+        targeting::phased_in_permanent_for_pin(state, source).map(|object| object.controller)
+    };
     match action {
         // CR 608.2b + CR 702.6a + CR 400.7: equip's one target is the creature chosen
         // at activation, rechecked as "target creature you control". One that left the
@@ -4805,35 +4879,29 @@ fn resolve_keyword_action(
         }
         // CR 702.122a: This permanent becomes an artifact creature UEOT.
         KeywordAction::Crew {
-            vehicle_id,
+            source,
             paid_creature_ids,
         } => {
-            if let Some(v) = state.objects.get(&vehicle_id) {
-                if v.zone == Zone::Battlefield {
-                    let controller = v.controller;
-                    state.add_transient_continuous_effect(
-                        vehicle_id,
-                        controller,
-                        Duration::UntilEndOfTurn,
-                        TargetFilter::SpecificObject { id: vehicle_id },
-                        vec![ContinuousModification::AddType {
-                            core_type: CoreType::Creature,
-                        }],
-                        None,
-                    );
-                    // CR 702.122a: the crew RESOLVED — the payoff is now in
-                    // force. Record the resolved-crew marker exactly here (single
-                    // write authority: `engine::record_crew_resolution`) so the
-                    // AI crew-repeat guard's payoff-in-force predicate keys on
-                    // explicit successful-Crew provenance rather than a
-                    // transient-effect shape match. Only installed payoffs and
-                    // only battlefield Vehicles record; a countered or otherwise
-                    // unresolved entry never reaches this arm.
-                    crate::game::engine::record_crew_resolution(state, vehicle_id);
-                }
+            let vehicle_id = source.object_id;
+            let controller = source_controller(source);
+            if let Some(controller) = controller {
+                state.add_transient_continuous_effect(
+                    vehicle_id,
+                    controller,
+                    Duration::UntilEndOfTurn,
+                    TargetFilter::SpecificObject { id: vehicle_id },
+                    vec![ContinuousModification::AddType {
+                        core_type: CoreType::Creature,
+                    }],
+                    None,
+                );
+                // CR 702.122e: only this Vehicle becomes crewed.
+                crate::game::engine::record_crew_resolution(state, vehicle_id);
             }
+            // CR 702.122b: losing the Vehicle does not undo the crew payment.
             events.push(GameEvent::VehicleCrewed {
-                vehicle_id,
+                vehicle_id: controller.map(|_| vehicle_id),
+                source: Some(source),
                 creatures: paid_creature_ids,
             });
             events.push(GameEvent::EffectResolved {
@@ -4846,45 +4914,43 @@ fn resolve_keyword_action(
         // CR 702.171b: The saddled designation is stored on the GameObject and
         // cleared at end of turn or when it leaves the battlefield.
         KeywordAction::Saddle {
-            mount_id,
+            source,
             paid_creature_ids,
         } => {
-            // CR 702.171b + CR 702.171c: single authority shared with the
-            // effect-level `BecomeSaddled` path — set the designation, record the
-            // saddling creatures, and emit `GameEvent::Saddled`.
-            crate::game::effects::saddle::mark_saddled(state, mount_id, paid_creature_ids, events);
+            effects::saddle::mark_saddled(state, source, paid_creature_ids, events);
             events.push(GameEvent::EffectResolved {
                 kind: EffectKind::Saddle,
-                source_id: mount_id,
+                source_id: source.object_id,
                 subject: None,
             });
         }
-        // CR 702.184a: Put charge counters equal to the tapped creature's power.
-        // The power reading was snapshot at announcement (CR 113.7a) so this is
-        // safe even if the paid creature has since left the battlefield.
+        // CR 702.184a + CR 702.184c: put charge counters equal to the tapped
+        // creature's power, or the characteristic a static ability names, plus
+        // any static-ability delta. CR 608.2h: the rules determine that number
+        // once, when this effect is applied, from the creature's current or last
+        // known information. Engine limitation: the engine places the value
+        // captured at announcement instead of reading it here.
         KeywordAction::Station {
-            spacecraft_id,
+            source,
             paid_creature_id,
             snapshot_power,
         } => {
-            let counters_added = snapshot_power.max(0) as u32;
-            let spacecraft_controller = state
-                .objects
-                .get(&spacecraft_id)
-                .filter(|sc| sc.zone == Zone::Battlefield)
-                .map(|sc| sc.controller);
-            if let (Some(controller), true) = (spacecraft_controller, counters_added > 0) {
-                if !effects::counters::add_counter_with_replacement(
-                    state,
-                    controller,
-                    spacecraft_id,
-                    CounterType::Generic("charge".to_string()),
-                    counters_added,
-                    // CR 614.16: station's charge counters are placed by a
-                    // resolving keyword action.
-                    crate::types::proposed_event::CounterCause::ResolvingEffect,
-                    events,
-                ) {
+            let spacecraft_id = source.object_id;
+            if let Some(controller) = source_controller(source) {
+                let counters_added = snapshot_power;
+                if counters_added > 0
+                    && !effects::counters::add_counter_with_replacement(
+                        state,
+                        controller,
+                        spacecraft_id,
+                        CounterType::Generic("charge".to_string()),
+                        counters_added,
+                        // CR 614.16: station's charge counters are placed by a
+                        // resolving keyword action.
+                        crate::types::proposed_event::CounterCause::ResolvingEffect,
+                        events,
+                    )
+                {
                     effects::counters::stash_pending_counter_completion_with_actions(
                         state,
                         EffectKind::Station,
@@ -4897,12 +4963,12 @@ fn resolve_keyword_action(
                     );
                     return None;
                 }
+                events.push(GameEvent::Stationed {
+                    spacecraft_id,
+                    creature_id: paid_creature_id,
+                    counters_added,
+                });
             }
-            events.push(GameEvent::Stationed {
-                spacecraft_id,
-                creature_id: paid_creature_id,
-                counters_added,
-            });
             events.push(GameEvent::EffectResolved {
                 kind: EffectKind::Station,
                 source_id: spacecraft_id,
@@ -5734,7 +5800,12 @@ fn battlefield_counter_snapshot(
     state
         .battlefield
         .iter()
-        .filter_map(|id| state.objects.get(id).map(|obj| (*id, obj.counters.clone())))
+        .filter_map(|id| {
+            state
+                .objects
+                .get(id)
+                .map(|obj| (*id, obj.counters(Reader::Bookkeeping).clone()))
+        })
         .collect()
 }
 
@@ -5901,6 +5972,7 @@ fn self_counter_ability_is_batch_candidate(ability: &ResolvedAbility) -> bool {
         context,
         optional_targeting,
         optional,
+        printed_clause: _,
         accepted_counter_placement: _,
         optional_player,
         optional_for,
@@ -6174,6 +6246,7 @@ fn fixed_controller_gain_life_ability_is_batch_candidate(ability: &ResolvedAbili
         context,
         optional_targeting,
         optional,
+        printed_clause: _,
         accepted_counter_placement: _,
         optional_player,
         optional_for,
@@ -6426,6 +6499,7 @@ fn fixed_opponent_effect_ability_is_batch_candidate(ability: &ResolvedAbility) -
         context,
         optional_targeting,
         optional,
+        printed_clause: _,
         accepted_counter_placement: _,
         optional_player,
         optional_for,
@@ -6698,7 +6772,12 @@ fn ability_has_no_legal_resolution_targets(
         // etc.), all of which are ALWAYS resolvable. Testing raw `target_filter()`
         // here would fork from that authority and silently drop an auto-accepted
         // "you may put a creature from your hand …" trigger (Kaalia et al.).
+        // CR 608.2d + CR 115.10a: a described Resolution-timed choice (such as an
+        // untargeted "you may turn a creature you control face up") does not
+        // declare a stack slot at all; it is chosen while applying the effect,
+        // so it must never be classified inert for lacking one.
         (crate::types::ability::extract_target_filter_from_effect(&ability.effect).is_some()
+            && ability.target_choice_timing == TargetChoiceTiming::Stack
             && slots.is_empty())
             || (!slots.is_empty() && slots.iter().all(|slot| slot.legal_targets.is_empty()))
     });
@@ -6897,6 +6976,7 @@ fn inert_trigger_abilities_eq_ignoring_provenance(
         context: a_context,
         optional_targeting: a_optional_targeting,
         optional: a_optional,
+        printed_clause: _,
         accepted_counter_placement: _,
         optional_player: a_optional_player,
         optional_for: a_optional_for,
@@ -6999,6 +7079,7 @@ fn inert_trigger_abilities_eq_ignoring_provenance(
         context: b_context,
         optional_targeting: b_optional_targeting,
         optional: b_optional,
+        printed_clause: _,
         accepted_counter_placement: _,
         optional_player: b_optional_player,
         optional_for: b_optional_for,
@@ -7391,22 +7472,32 @@ pub fn stack_display_groups(state: &GameState) -> Vec<StackDisplayGroup> {
 /// on an occurrence that has since changed zones names nothing). This is the
 /// public, unindexed presentation of the lease map; read it from rules state.
 pub(crate) fn stack_revealed_card_names(state: &GameState) -> BTreeMap<ObjectId, Vec<String>> {
-    state
-        .stack_bound_reveals
-        .iter()
-        .filter_map(|(entry, occurrences)| {
-            let names: Vec<String> = occurrences
-                .iter()
-                .filter_map(|occurrence| {
-                    state.objects.get(&occurrence.object_id).and_then(|object| {
-                        (ObjectIncarnationRef::from_object(object) == *occurrence)
-                            .then(|| object.name.clone())
-                    })
-                })
-                .collect();
-            (!names.is_empty()).then_some((*entry, names))
-        })
-        .collect()
+    let mut publications = BTreeMap::<_, Vec<_>>::new();
+    for (entry, occurrences) in state.stack_bound_reveals.iter() {
+        let names = occurrences.iter().filter_map(|occurrence| {
+            state.objects.get(&occurrence.object_id).and_then(|object| {
+                (ObjectIncarnationRef::from_object(object) == *occurrence)
+                    .then(|| object.name.clone())
+            })
+        });
+        let mut names = names.peekable();
+        if names.peek().is_some() {
+            publications.entry(*entry).or_default().extend(names);
+        }
+    }
+    for (entry, occurrences) in state.unindexed_library_pile_reveals.iter().chain(
+        state
+            .private_library_piles
+            .iter()
+            .map(|frame| (&frame.reveal_anchor, &frame.face_up)),
+    ) {
+        let names =
+            super::effects::separate_piles::private_library::public_pile_names(state, occurrences);
+        if !names.is_empty() {
+            publications.entry(*entry).or_default().extend(names);
+        }
+    }
+    publications
 }
 
 /// [`stack_display_groups`] over a viewer projection, with the public reveal
@@ -7472,6 +7563,12 @@ struct StackGroupKey {
     description: Option<String>,
     selected_mode_labels: Vec<String>,
     targets: Vec<TargetRef>,
+    /// CR 400.7 + CR 608.2b: the ordered target currency from
+    /// `derived_views::stack_entry_target_currency`, as published by
+    /// `stack_entry_targets`. Two otherwise-equal entries where only one still
+    /// names the pinned incarnation must not coalesce, because the drawn
+    /// representative is the only row whose targets the display reads.
+    target_currency: Vec<bool>,
     paid: Option<StackPaidSnapshot>,
     is_pending: bool,
     provenance: Option<crate::types::game_state::SyntheticTriggerProvenance>,
@@ -7510,6 +7607,10 @@ fn group_key(
         .ability
         .map(flatten_targets_in_chain)
         .unwrap_or_default();
+    let target_currency = crate::game::derived_views::stack_entry_target_currency(state, entry)
+        .into_iter()
+        .map(|(_, current)| current)
+        .collect();
     let selected_mode_labels = effective_ability
         .ability
         .map(|ability| ability.selected_mode_labels.clone())
@@ -7530,6 +7631,7 @@ fn group_key(
         description: description.map(str::to_owned),
         selected_mode_labels,
         targets,
+        target_currency,
         paid,
         is_pending: effective_ability.is_pending,
         provenance,
@@ -7561,10 +7663,47 @@ pub(crate) fn is_permanent_spell(state: &GameState, object_id: ObjectId) -> bool
     })
 }
 
+/// CR 702.185a: "If this spell's warp cost was paid, exile the permanent this
+/// spell becomes at the beginning of the next end step." The one epilogue for a
+/// permanent spell recorded as cast for its warp cost, shared by `resolve_top`
+/// (Execute path) and `engine_replacement` (NeedsChoice path). The paid cost
+/// decides (CR 400.7d), not the permanent's keywords: warp granted to cards in
+/// hand (Tannuk, Steadfast Second) isn't on the permanent.
+pub(crate) fn apply_warp_cast_epilogue(
+    state: &mut GameState,
+    object_id: ObjectId,
+    controller: crate::types::player::PlayerId,
+    events: &mut Vec<GameEvent>,
+) {
+    // CR 702.185a: create one delayed exile for this Warp cast. The cast marker
+    // suppresses a repeat installation for the same incarnation.
+    let already_applied = state.objects.get(&object_id).is_none_or(|obj| {
+        matches!(
+            obj.cast_variant_paid,
+            Some((crate::types::ability::CastVariantPaid::Warp, _))
+        )
+    });
+    if already_applied {
+        return;
+    }
+    create_warp_delayed_trigger(state, object_id, controller, events);
+    // CR 702.185a + CR 400.7: stamp the per-object warp marker after
+    // `reset_for_battlefield_entry` cleared it, mirroring the Evoke /
+    // Impending / Suspend stamps. Read by the target-scoped
+    // "if that creature was cast for its warp cost" rider (Full Bore)
+    // via `AbilityCondition::CastVariantPaid { subject: Target }`. The
+    // marker is cleared whenever the object enters the battlefield, so a
+    // permanent recast from exile does not carry it (CR 400.7).
+    stamp_cast_variant_paid(
+        state,
+        object_id,
+        crate::types::ability::CastVariantPaid::Warp,
+    );
+}
+
 /// CR 702.185a: Create the Warp delayed trigger that exiles the permanent at end step
-/// and grants WarpExile casting permission. Shared between resolve_top (Execute path)
-/// and engine_replacement (NeedsChoice path).
-pub(crate) fn create_warp_delayed_trigger(
+/// and grants WarpExile casting permission.
+fn create_warp_delayed_trigger(
     state: &mut GameState,
     object_id: ObjectId,
     controller: crate::types::player::PlayerId,
@@ -8102,7 +8241,7 @@ mod tests {
         for kind in [
             StackEntryKind::KeywordAction {
                 action: crate::types::ability::KeywordAction::Crew {
-                    vehicle_id: source,
+                    source: ObjectIncarnationRef::from_object(&state.objects[&source]),
                     paid_creature_ids: vec![],
                 },
             },
@@ -8463,6 +8602,45 @@ mod tests {
             PlayerId(0),
         )));
         root.set_cast_occurrence_recursive(Some(occurrence));
+        root.printed_clause = crate::types::display_only::DisplayOnly::new(Some(Box::new(
+            crate::types::ability::PrintedClause {
+                face_name: "Sentinel".into(),
+                producer: crate::types::ability::PrintedProducer::Spell(0),
+                depth: 0,
+                fragment: "private".into(),
+            },
+        )));
+        root.sub_ability.as_mut().unwrap().printed_clause = root.printed_clause.clone();
+        root.else_ability.as_mut().unwrap().printed_clause = root.printed_clause.clone();
+        let mut activated = state.clone();
+        push_copy_to_stack(
+            &mut activated,
+            StackEntry {
+                id: copy_id,
+                source_id,
+                controller: PlayerId(0),
+                kind: StackEntryKind::ActivatedAbility {
+                    source_id,
+                    ability: Box::new(root.clone()),
+                },
+            },
+            None,
+            &mut Vec::new(),
+        );
+        let activation = activated.stack.back().unwrap().ability().unwrap();
+        assert!(activation.printed_clause.is_none());
+        assert!(activation
+            .sub_ability
+            .as_ref()
+            .unwrap()
+            .printed_clause
+            .is_none());
+        assert!(activation
+            .else_ability
+            .as_ref()
+            .unwrap()
+            .printed_clause
+            .is_none());
         let journal_len = state
             .spells_cast_this_turn_by_player
             .get(&PlayerId(0))
@@ -8488,6 +8666,7 @@ mod tests {
 
         fn graph_is_clear(ability: &ResolvedAbility) -> bool {
             ability.cast_occurrence.is_none()
+                && ability.printed_clause.is_none()
                 && ability.sub_ability.as_deref().is_none_or(graph_is_clear)
                 && ability.else_ability.as_deref().is_none_or(graph_is_clear)
         }
@@ -9266,19 +9445,37 @@ mod tests {
     fn auto_accepted_no_target_slot_ability_is_not_inert() {
         let source_id = ObjectId(100);
         let origin = MayTriggerOrigin::Printed { trigger_index: 0 };
-        for effect in [
-            Effect::Draw {
-                count: QuantityExpr::Fixed { value: 1 },
-                target: TargetFilter::Controller,
-            },
-            Effect::Sacrifice {
-                target: TargetFilter::Typed(TypedFilter::creature()),
-                count: QuantityExpr::Fixed { value: 1 }.into(),
-                min_count: 0,
-            },
+        for (effect, timing) in [
+            (
+                Effect::Draw {
+                    count: QuantityExpr::Fixed { value: 1 },
+                    target: TargetFilter::Controller,
+                },
+                TargetChoiceTiming::Stack,
+            ),
+            (
+                Effect::Sacrifice {
+                    target: TargetFilter::Typed(TypedFilter::creature()),
+                    count: QuantityExpr::Fixed { value: 1 }.into(),
+                    min_count: 0,
+                },
+                TargetChoiceTiming::Stack,
+            ),
+            // CR 608.2d + CR 115.10a: a described Resolution-timed turn-face-up
+            // surfaces an extractor filter but declares no stack slot; it is
+            // still always resolvable and must not be classified inert.
+            (
+                Effect::TurnFaceUp {
+                    target: TargetFilter::Typed(
+                        TypedFilter::creature().controller(ControllerRef::You),
+                    ),
+                },
+                TargetChoiceTiming::Resolution,
+            ),
         ] {
             let mut state = setup();
             let mut ability = ResolvedAbility::new(effect, vec![], source_id, PlayerId(0));
+            ability.target_choice_timing = timing;
             ability.optional = true;
             ability.may_trigger_origin = Some(origin.clone());
             state.set_may_trigger_auto_choice(
@@ -9604,7 +9801,7 @@ mod tests {
             let battle = state.objects.get_mut(&battle_id).unwrap();
             battle.card_types.core_types.push(CoreType::Battle);
             battle.card_types.subtypes.push("Siege".to_string());
-            battle.defense = Some(4);
+            battle.set_defense(Some(4));
             battle.base_defense = Some(4);
         }
 
@@ -9628,7 +9825,7 @@ mod tests {
         assert!(!state.players[0].graveyard.contains(&battle_id));
         assert_eq!(
             state.objects[&battle_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Defense)
                 .copied(),
             Some(4)
@@ -10094,8 +10291,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&first_target).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
         }
 
         let second_target = create_object(
@@ -10108,8 +10305,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&second_target).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
         }
 
         let spell_id = create_object(
@@ -10170,7 +10367,10 @@ mod tests {
         resolve_top(&mut state, &mut events);
 
         assert!(state.players[0].graveyard.contains(&spell_id));
-        assert_eq!(state.objects[&second_target].damage_marked, 2);
+        assert_eq!(
+            state.objects[&second_target].damage_marked(Reader::Outside),
+            2
+        );
         assert!(
             events.iter().any(|event| matches!(
                 event,
@@ -10853,8 +11053,8 @@ mod tests {
         {
             let obj = state.objects.get_mut(&target_id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
         state.battlefield.push_back(target_id);
 
@@ -11500,6 +11700,73 @@ mod tests {
         );
     }
 
+    /// CR 400.7 + CR 608.2b: two same-source activations naming the same
+    /// storage id coalesce only when the announced incarnation is equally
+    /// current. A stale announcement and a current one sharing a target id
+    /// stay separate so the drawn representative carries the current arrow;
+    /// two current ones (or two stale ones) still coalesce.
+    #[test]
+    fn stack_display_groups_distinguish_target_currency() {
+        use crate::types::ability::{Effect, ResolvedAbility};
+        use crate::types::identifiers::{CardId, ObjectId};
+
+        let mut state = GameState::new_two_player(42);
+        let sid = crate::game::zones::create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Pinger".to_string(),
+            Zone::Battlefield,
+        );
+        let target = crate::game::zones::create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(1),
+            "Grizzly Bears".to_string(),
+            Zone::Battlefield,
+        );
+        let mk_entry = |state: &GameState, id: u64| {
+            let mut ability = ResolvedAbility::new(
+                Effect::NoOp,
+                vec![TargetRef::Object(target)],
+                sid,
+                PlayerId(0),
+            );
+            ability.announce_target_pins(state);
+            StackEntry {
+                id: ObjectId(id),
+                source_id: sid,
+                controller: PlayerId(0),
+                kind: StackEntryKind::ActivatedAbility {
+                    source_id: sid,
+                    ability: Box::new(ability),
+                },
+            }
+        };
+
+        let stale = mk_entry(&state, 10_001);
+        state.objects.get_mut(&target).unwrap().bump_incarnation();
+        let current_a = mk_entry(&state, 10_002);
+        let current_b = mk_entry(&state, 10_003);
+        state.stack.push_back(stale);
+        state.stack.push_back(current_a);
+        state.stack.push_back(current_b);
+
+        let groups = stack_display_groups(&state);
+        assert_eq!(
+            groups.len(),
+            2,
+            "mixed target currency must not coalesce; got {groups:?}"
+        );
+        assert_eq!(groups[0].member_ids, vec![ObjectId(10_001)]);
+        assert_eq!(
+            groups[1].member_ids,
+            vec![ObjectId(10_002), ObjectId(10_003)],
+            "equal target currency still coalesces"
+        );
+        assert_eq!(groups[1].count, 2);
+    }
+
     /// KeywordAction entries (Equip/Crew/etc.) carry their targets inside
     /// the enum variant, invisible to the target-aware `group_key`. To
     /// avoid an M1-style target-coalescing bug, `stack_display_groups`
@@ -11664,10 +11931,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&spell_id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(1);
-            obj.base_toughness = Some(1);
-            obj.power = Some(1);
-            obj.toughness = Some(1);
+            obj.set_copiable_base_power(Some(1));
+            obj.set_copiable_base_toughness(Some(1));
+            obj.set_power(Some(1));
+            obj.set_toughness(Some(1));
         }
 
         let resolved = ResolvedAbility::new(
@@ -11871,6 +12138,7 @@ mod tests {
     // run_post_action_pipeline) — they are runtime tests, not shape tests.
 
     mod batch_resolve {
+        use crate::game::object_reads::Reader;
         // Driver internals under test (the stack module).
         use super::super::{
             batch_run_len, consumed_trigger_event_occurrences, effects,
@@ -12069,10 +12337,10 @@ mod tests {
             );
             {
                 let obj = state.objects.get_mut(&id).unwrap();
-                obj.base_power = Some(power);
-                obj.base_toughness = Some(toughness);
-                obj.power = Some(power);
-                obj.toughness = Some(toughness);
+                obj.set_copiable_base_power(Some(power));
+                obj.set_copiable_base_toughness(Some(toughness));
+                obj.set_power(Some(power));
+                obj.set_toughness(Some(toughness));
                 obj.base_card_types = crate::types::card_type::CardType {
                     supertypes: vec![],
                     core_types: vec![CoreType::Creature],
@@ -12103,7 +12371,7 @@ mod tests {
             {
                 let obj = state.objects.get_mut(&id).unwrap();
                 obj.base_loyalty = Some(loyalty);
-                obj.loyalty = Some(loyalty);
+                obj.set_loyalty(Some(loyalty));
                 obj.base_card_types = crate::types::card_type::CardType {
                     supertypes: vec![],
                     core_types: vec![CoreType::Planeswalker],
@@ -12139,10 +12407,10 @@ mod tests {
             );
             {
                 let obj = state.objects.get_mut(&id).unwrap();
-                obj.base_power = Some(power);
-                obj.base_toughness = Some(toughness);
-                obj.power = Some(power);
-                obj.toughness = Some(toughness);
+                obj.set_copiable_base_power(Some(power));
+                obj.set_copiable_base_toughness(Some(toughness));
+                obj.set_power(Some(power));
+                obj.set_toughness(Some(toughness));
                 obj.base_card_types = crate::types::card_type::CardType {
                     supertypes: vec![],
                     core_types: vec![CoreType::Creature],
@@ -12193,10 +12461,10 @@ mod tests {
             );
             {
                 let obj = state.objects.get_mut(&id).unwrap();
-                obj.base_power = Some(power);
-                obj.base_toughness = Some(toughness);
-                obj.power = Some(power);
-                obj.toughness = Some(toughness);
+                obj.set_copiable_base_power(Some(power));
+                obj.set_copiable_base_toughness(Some(toughness));
+                obj.set_power(Some(power));
+                obj.set_toughness(Some(toughness));
                 obj.base_card_types = crate::types::card_type::CardType {
                     supertypes: vec![],
                     core_types: vec![CoreType::Creature],
@@ -12324,10 +12592,10 @@ mod tests {
             );
             let obj = state.objects.get_mut(&source).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(1);
-            obj.base_toughness = Some(1);
-            obj.power = Some(1);
-            obj.toughness = Some(1);
+            obj.set_copiable_base_power(Some(1));
+            obj.set_copiable_base_toughness(Some(1));
+            obj.set_power(Some(1));
+            obj.set_toughness(Some(1));
             source
         }
 
@@ -12604,8 +12872,8 @@ mod tests {
             assert!(batched.stack.is_empty() && sequential.stack.is_empty());
             for id in token_ids(&batched) {
                 let o = &batched.objects[&id];
-                assert_eq!(o.power, Some(1));
-                assert_eq!(o.toughness, Some(1));
+                assert_eq!(o.power(Reader::Outside), Some(1));
+                assert_eq!(o.toughness(Reader::Outside), Some(1));
                 assert!(o.card_types.core_types.contains(&CoreType::Creature));
             }
         }
@@ -12979,14 +13247,14 @@ mod tests {
             assert_eq!(state.stack.len(), 1);
             assert_eq!(
                 state.objects[&top_source]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Plus1Plus1)
                     .copied(),
                 Some(2)
             );
             assert!(
                 !state.objects[&lower_source]
-                    .counters
+                    .counters(Reader::Outside)
                     .contains_key(&CounterType::Plus1Plus1),
                 "different-source trigger below the prefix must remain unresolved"
             );
@@ -13009,6 +13277,7 @@ mod tests {
             state.push_proliferate_frame(PendingProliferateActions {
                 actor: PlayerId(0),
                 source_id: ObjectId(9_501),
+                referent_set: None,
                 remaining: 1,
             });
 
@@ -13050,7 +13319,7 @@ mod tests {
                     prevention_tally: Vec::new(),
                     sub_step: crate::types::game_state::CombatDamageSubStep::Regular,
                     replacement: None,
-                    unpreventable_counter_riders: Vec::new(),
+                    unpreventable_damage_riders: Vec::new(),
                     phase_c_remnant: None,
                 }));
             assert!(
@@ -13105,6 +13374,7 @@ mod tests {
 
             state.pending_token_battlefield_entry = Some(Box::new(PendingTokenBattlefieldEntry {
                 blocking_attacker: None,
+                blocking_choice: Default::default(),
                 object_id: ObjectId(94),
                 name: "checkpoint token".to_string(),
                 source_id: ObjectId(95),
@@ -13124,7 +13394,7 @@ mod tests {
                 .objects
                 .get_mut(&source)
                 .unwrap()
-                .counters
+                .counters_mut(Reader::Outside)
                 .insert(CounterType::Minus1Minus1, 1);
 
             push_self_counter_trigger(&mut state, source, life_event(PlayerId(0), 1));
@@ -13576,6 +13846,8 @@ mod tests {
                 count: 1,
                 actor: PlayerId(0),
                 instruction_lead: None,
+                zone: None,
+                battlefield_incarnation: Default::default(),
             };
             let loyalty = counter_added(CounterType::Loyalty);
             let generic = counter_added(CounterType::Generic("loyalty".to_string()));
@@ -14095,7 +14367,7 @@ mod tests {
                 .iter()
                 .map(|id| {
                     state.objects[id]
-                        .counters
+                        .counters(Reader::Outside)
                         .get(&CounterType::Plus1Plus1)
                         .copied()
                         .unwrap_or(0)
@@ -14194,7 +14466,7 @@ mod tests {
                 .iter()
                 .map(|id| {
                     state.objects[id]
-                        .counters
+                        .counters(Reader::Outside)
                         .get(&CounterType::Plus1Plus1)
                         .copied()
                         .unwrap_or(0)
@@ -14320,6 +14592,7 @@ mod tests {
             let base = TokenSpec {
                 blocking_attacker: None,
                 blocking_attacker_incarnation: None,
+                blocking_choice: Default::default(),
                 characteristics: crate::types::proposed_event::TokenCharacteristics {
                     display_name: "Insect".to_string(),
                     power: Some(1),
@@ -14341,6 +14614,7 @@ mod tests {
                 source_id: ObjectId(1),
                 controller: PlayerId(0),
                 attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+                copied_face: None,
             };
             // Bare spec passes.
             assert!(super::super::effects::token::spec_emits_only_etb_pair(
@@ -15635,10 +15909,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![ManaColor::Green];
@@ -15736,13 +16010,14 @@ mod tests {
             }];
             {
                 let o = base.objects.get_mut(&id).unwrap();
-                o.base_power = Some(1);
-                o.base_toughness = Some(1);
-                o.power = Some(1);
-                o.toughness = Some(1);
+                o.set_copiable_base_power(Some(1));
+                o.set_copiable_base_toughness(Some(1));
+                o.set_power(Some(1));
+                o.set_toughness(Some(1));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
-                o.counters.insert(CounterType::Plus1Plus1, 2);
+                o.counters_mut(Reader::Outside)
+                    .insert(CounterType::Plus1Plus1, 2);
                 o.base_static_definitions = Arc::new(vec![sd.clone()]);
                 o.static_definitions = vec![sd].into();
             }
@@ -15797,10 +16072,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = base.objects.get_mut(&id).unwrap();
-                o.base_power = Some(1);
-                o.base_toughness = Some(1);
-                o.power = Some(1);
-                o.toughness = Some(1);
+                o.set_copiable_base_power(Some(1));
+                o.set_copiable_base_toughness(Some(1));
+                o.set_power(Some(1));
+                o.set_toughness(Some(1));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![ManaColor::Green];
@@ -15900,10 +16175,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = base.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 creature_ids.push(id);
@@ -15949,7 +16224,11 @@ mod tests {
             flush_layers(&mut base);
             for &id in &creature_ids {
                 let o = base.objects.get(&id).unwrap();
-                assert_eq!(o.power, Some(2), "condition should be off below threshold");
+                assert_eq!(
+                    o.power(Reader::Outside),
+                    Some(2),
+                    "condition should be off below threshold"
+                );
             }
 
             let src = add_scute_source(&mut base);
@@ -15984,7 +16263,7 @@ mod tests {
             for &id in &creature_ids {
                 let o = normal.objects.get(&id).unwrap();
                 assert_eq!(
-                    o.power,
+                    o.power(Reader::Outside),
                     Some(3),
                     "pre-existing creature must be buffed after the condition flips on"
                 );
@@ -16077,10 +16356,10 @@ mod tests {
             );
             {
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(1);
-                o.base_toughness = Some(1);
-                o.power = Some(1);
-                o.toughness = Some(1);
+                o.set_copiable_base_power(Some(1));
+                o.set_copiable_base_toughness(Some(1));
+                o.set_power(Some(1));
+                o.set_toughness(Some(1));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![];
@@ -16163,10 +16442,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
             }
@@ -16260,10 +16539,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
             }
@@ -16372,10 +16651,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![];
@@ -16463,7 +16742,7 @@ mod tests {
                     .iter()
                     .filter_map(|id| state.objects.get(id))
                     .filter(|o| o.name.starts_with("WashBear"))
-                    .map(|o| (o.power, o.toughness))
+                    .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                     .collect();
                 pts.sort();
                 pts
@@ -16510,10 +16789,10 @@ mod tests {
             );
             {
                 let o = state.objects.get_mut(&bear).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
             }
@@ -16616,7 +16895,7 @@ mod tests {
                     .iter()
                     .filter_map(|id| state.objects.get(id))
                     .find(|o| o.name == "GateBear")
-                    .map(|o| (o.power, o.toughness))
+                    .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                     .unwrap()
             };
             assert_eq!(
@@ -16649,10 +16928,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
             }
@@ -16742,7 +17021,7 @@ mod tests {
                     .iter()
                     .filter_map(|id| state.objects.get(id))
                     .find(|o| o.name == "TheftBear0")
-                    .map(|o| (o.power, o.toughness))
+                    .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                     .unwrap()
             };
             assert_eq!(
@@ -16775,10 +17054,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = base.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_card_types.subtypes = vec!["Bear".to_string()];
@@ -16831,10 +17110,10 @@ mod tests {
                 );
                 {
                     let o = s.objects.get_mut(&id).unwrap();
-                    o.base_power = Some(1);
-                    o.base_toughness = Some(1);
-                    o.power = Some(1);
-                    o.toughness = Some(1);
+                    o.set_copiable_base_power(Some(1));
+                    o.set_copiable_base_toughness(Some(1));
+                    o.set_power(Some(1));
+                    o.set_toughness(Some(1));
                     o.base_card_types.core_types = vec![CoreType::Creature];
                     o.card_types.core_types = vec![CoreType::Creature];
                     o.base_card_types.subtypes = vec!["Insect".to_string()];
@@ -16892,10 +17171,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![ManaColor::Green];
@@ -16957,10 +17236,10 @@ mod tests {
                     generic: 0,
                 };
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(1);
-                o.base_toughness = Some(1);
-                o.power = Some(1);
-                o.toughness = Some(1);
+                o.set_copiable_base_power(Some(1));
+                o.set_copiable_base_toughness(Some(1));
+                o.set_power(Some(1));
+                o.set_toughness(Some(1));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![ManaColor::Green];
@@ -17034,10 +17313,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
                 o.base_color = vec![ManaColor::Green];
@@ -17134,10 +17413,10 @@ mod tests {
                     Zone::Battlefield,
                 );
                 let o = state.objects.get_mut(&id).unwrap();
-                o.base_power = Some(2);
-                o.base_toughness = Some(2);
-                o.power = Some(2);
-                o.toughness = Some(2);
+                o.set_copiable_base_power(Some(2));
+                o.set_copiable_base_toughness(Some(2));
+                o.set_power(Some(2));
+                o.set_toughness(Some(2));
                 o.base_card_types.core_types = vec![CoreType::Creature];
                 o.card_types.core_types = vec![CoreType::Creature];
             }
@@ -17284,10 +17563,10 @@ mod tests {
                 Zone::Battlefield,
             );
             let o = state.objects.get_mut(&id).unwrap();
-            o.base_power = Some(2);
-            o.base_toughness = Some(2);
-            o.power = Some(2);
-            o.toughness = Some(2);
+            o.set_copiable_base_power(Some(2));
+            o.set_copiable_base_toughness(Some(2));
+            o.set_power(Some(2));
+            o.set_toughness(Some(2));
             o.base_card_types.core_types = vec![CoreType::Creature];
             o.card_types.core_types = vec![CoreType::Creature];
             o.base_color.clone_from(&colors);
@@ -17303,7 +17582,7 @@ mod tests {
                 .iter()
                 .filter_map(|id| state.objects.get(id))
                 .filter(|o| o.name.starts_with(prefix))
-                .map(|o| (o.power, o.toughness))
+                .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                 .collect();
             pts.sort();
             pts
@@ -17318,7 +17597,7 @@ mod tests {
                 .iter()
                 .filter_map(|id| state.objects.get(id))
                 .filter(|o| o.base_name.starts_with(prefix))
-                .map(|o| (o.power, o.toughness))
+                .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                 .collect();
             pts.sort();
             pts
@@ -17555,8 +17834,11 @@ mod tests {
                     .battlefield
                     .iter()
                     .filter_map(|id| s.objects.get(id))
-                    .filter(|o| o.base_power == Some(2) && o.base_toughness == Some(2))
-                    .map(|o| (o.power, o.toughness))
+                    .filter(|o| {
+                        o.copiable_base_power(Reader::Outside) == Some(2)
+                            && o.copiable_base_toughness(Reader::Outside) == Some(2)
+                    })
+                    .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                     .collect();
                 pts.sort();
                 pts
@@ -17724,8 +18006,8 @@ mod tests {
                 s.battlefield
                     .iter()
                     .filter_map(|id| s.objects.get(id))
-                    .find(|o| o.base_power == Some(2))
-                    .map(|o| (o.power, o.toughness))
+                    .find(|o| o.copiable_base_power(Reader::Outside) == Some(2))
+                    .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                     .expect("pre-existing Doppelganger on battlefield")
             };
             assert_eq!(
@@ -17955,7 +18237,7 @@ mod tests {
                     .iter()
                     .filter_map(|id| s.objects.get(id))
                     .find(|o| o.name == "Insect")
-                    .map(|o| (o.power, o.toughness))
+                    .map(|o| (o.power(Reader::Outside), o.toughness(Reader::Outside)))
                     .expect("entrant on battlefield")
             };
             // Non-vacuity: the P/T writer genuinely reaches the entrant, and the
@@ -18612,9 +18894,14 @@ mod tests {
             for &id in a.battlefield.iter() {
                 let oa = a.objects.get(&id).expect("a object");
                 let ob = b.objects.get(&id).expect("b object");
-                assert_eq!(oa.power, ob.power, "{label}: power mismatch for {id:?}");
                 assert_eq!(
-                    oa.toughness, ob.toughness,
+                    oa.power(Reader::Outside),
+                    ob.power(Reader::Outside),
+                    "{label}: power mismatch for {id:?}"
+                );
+                assert_eq!(
+                    oa.toughness(Reader::Outside),
+                    ob.toughness(Reader::Outside),
                     "{label}: toughness mismatch for {id:?}"
                 );
                 assert_eq!(
@@ -18901,8 +19188,13 @@ mod tests {
         let obj = &state.objects[&spell_id];
         assert_eq!(obj.zone, Zone::Battlefield);
         assert!(obj.transformed);
-        assert_eq!(obj.counters.get(&CounterType::Loyalty).copied(), Some(6));
-        assert_eq!(obj.loyalty, Some(6));
+        assert_eq!(
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Loyalty)
+                .copied(),
+            Some(6)
+        );
+        assert_eq!(obj.loyalty(Reader::Outside), Some(6));
     }
 
     /// CR 310.4b + CR 712.14a: The same cast-transformed stack path must use the
@@ -18952,8 +19244,13 @@ mod tests {
         let obj = &state.objects[&spell_id];
         assert_eq!(obj.zone, Zone::Battlefield);
         assert!(obj.transformed);
-        assert_eq!(obj.counters.get(&CounterType::Defense).copied(), Some(5));
-        assert_eq!(obj.defense, Some(5));
+        assert_eq!(
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Defense)
+                .copied(),
+            Some(5)
+        );
+        assert_eq!(obj.defense(Reader::Outside), Some(5));
     }
 
     /// **§6 R26 — `resolve_top`'s BEHAVIOUR IS UNCHANGED ACROSS THE
@@ -19135,7 +19432,7 @@ mod tests {
                 let obj = state.objects.get_mut(&spell_id).unwrap();
                 obj.card_types.core_types.push(CoreType::Planeswalker);
                 obj.printed_loyalty = Some(crate::types::card::PrintedLoyalty::X);
-                obj.loyalty = None;
+                obj.set_loyalty(None);
             }
             if let Some(x_value) = snapshot_x {
                 state.stack_paid_facts.insert(
@@ -19174,7 +19471,7 @@ mod tests {
             );
             assert_eq!(
                 state.objects[&spell_id]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Loyalty)
                     .copied()
                     .unwrap_or(0),

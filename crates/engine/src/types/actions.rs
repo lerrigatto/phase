@@ -5,7 +5,7 @@ use super::counter::CounterType;
 use super::game_state::{
     AutoMayChoice, AutoPassRequest, CastPaymentMode, CombatDamageAssignmentMode,
     CompanionDeclaration, CounterCostChoice, CounterMoveChoice, CounterRemovalResponse,
-    MayTriggerAutoChoiceScope, MayTriggerAutoChoiceSelector, PriorityPassingMode,
+    LoopRecordingKey, MayTriggerAutoChoiceScope, MayTriggerAutoChoiceSelector, PriorityPassingMode,
     ReplacementAutoChoiceId, ShardChoice, YieldScope, YieldTarget,
 };
 use super::identifiers::{CardId, ObjectId};
@@ -14,6 +14,7 @@ use super::mana::{ManaPipId, ManaSourceSelection, ManaType};
 use super::match_config::DeckCardCount;
 use super::phase::Phase;
 use super::player::{PlayerCounterKind, PlayerId};
+use super::un_actions::SayPhraseReport;
 use super::zones::Zone;
 use crate::analysis::decision_template::{
     AnnouncementSubject, DecisionSlot, DecisionTemplate, PinnedDecision, Ranking, TargetPin,
@@ -300,6 +301,16 @@ pub enum GameAction {
     },
     TapLandForMana {
         selection: ManaSourceSelection,
+        /// CR 605.3a + CR 602.2b + CR 601.2g-h: the land mana ability's
+        /// mana-payment preference, the same opt-in as `ActivateAbility`'s.
+        /// `Manual` stops in the ability's own `ManaAbilityManaPayment` window
+        /// before its mana cost is paid; a land ability with no mana in its cost
+        /// has nothing to direct. Only a land ability whose mana cost is generic
+        /// only (Overflowing Basin's {1}) honours Manual; any other mana cost
+        /// (Sunken Ruins' {U/B}, Arena of Glory's {R}) is paid automatically in
+        /// every mode (see `casting::ManaAbilityPaymentModes::AutoOnly`).
+        #[serde(default, skip_serializing_if = "CastPaymentMode::is_auto")]
+        payment_mode: CastPaymentMode,
     },
     /// CR 605.3a: Activate one exact engine-authored mana-source capability.
     /// Unlike the legacy land-only action, this covers mana abilities on every
@@ -337,8 +348,9 @@ pub enum GameAction {
     ChooseRemoveCounterCostDistribution {
         distribution: Vec<CounterCostChoice>,
     },
-    /// CR 705.1: Krark's Thumb keep-choice — indices into `results` the player
-    /// keeps (ignoring the rest, CR 614.1a). Length must equal `keep_count`.
+    /// CR 705.1: Krark's Thumb keep-choice — `keep_indices[i]` is the coin the player
+    /// keeps from set `i` of the prompt (ignoring the rest of that set, CR 614.1a).
+    /// Length must equal the number of sets.
     SelectCoinFlips {
         keep_indices: Vec<usize>,
     },
@@ -662,6 +674,30 @@ pub enum GameAction {
     PayUnlessCost {
         pay: bool,
     },
+    /// Un-card (no CR entry): one host-stamped saying of an in-flight spoken
+    /// unless-cost whose pace is timed (Toy Boat's "Say \"Toy Boat\" quickly").
+    ///
+    /// A timed payment is answered with this instead of
+    /// `PayUnlessCost { pay: true }`, because the engine validates each saying's
+    /// host-stamped instant against the window it stores
+    /// (`types::un_actions::SayPhrasePayment`). The division of responsibility
+    /// is the one `WaitingFor::PhysicalContest` uses: the host observes the
+    /// human's wall clock, the deterministic engine decides. `payment` names
+    /// the engine-authored instance (a delayed frame from an earlier payment is
+    /// ignored), `seq`/`at_ms` are the host's observation (epoch milliseconds),
+    /// and `report` says whether the host observed a saying or only that its
+    /// clock passed the window — an expiry can lapse the payment but never pay
+    /// it. A host that relays this action from a remote seat replaces `at_ms`
+    /// with its own clock ([`GameAction::stamped_by_host`]).
+    SayPhrase {
+        payment: u64,
+        #[serde(default)]
+        seq: u32,
+        #[serde(deserialize_with = "super::un_actions::deserialize_host_ms")]
+        at_ms: u64,
+        #[serde(default)]
+        report: SayPhraseReport,
+    },
     /// CR 118.12a: Choose **which** sub-cost branch to pay from a disjunctive
     /// unless-cost ("unless they X or Y"). The `UnlessCostBranch` discriminant
     /// is `Decline` (fall through to the effect) or `Pay { index }` (re-enter
@@ -883,9 +919,10 @@ pub enum GameAction {
     ChooseCounterMoveDistribution {
         selections: Vec<CounterMoveChoice>,
     },
-    /// CR 107.1c + CR 608.2d: Submit the resolution-time "remove any number of
-    /// counters" selection (Rhys, the Evermore; Tetravus). Answers a
-    /// `WaitingFor::RemoveCountersChoice`. Removing zero is a legal election.
+    /// CR 107.1c + CR 608.2d: Submit the resolution-time counter-removal
+    /// selection (Rhys, the Evermore; Tetravus; Thrull Parasite). Answers a
+    /// `WaitingFor::RemoveCountersChoice`. Removing zero is a legal election
+    /// only when the effect lets the player choose how many to remove.
     ChooseCountersToRemove {
         response: CounterRemovalResponse,
     },
@@ -1099,6 +1136,13 @@ pub enum GameAction {
     RevokeResolveAllConsent {
         epoch: u64,
         representative: PlayerId,
+    },
+    /// CR 732.2a: report the acting player's loop-recording key in
+    /// `LoopDetectionMode::Tournament`. Legal in any WaitingFor state and routed to
+    /// the acting player, like the other preference actions. Last, so the derived
+    /// `GameActionKind` ordering of the existing variants stays stable.
+    SetLoopRecordingKey {
+        key: LoopRecordingKey,
     },
 }
 
@@ -2092,6 +2136,31 @@ fn push_decision_template(ids: &mut Vec<ObjectId>, template: &DecisionTemplate) 
 }
 
 impl GameAction {
+    /// Un-card (no CR entry): stamp a host-observed action with the host's own
+    /// clock (epoch milliseconds).
+    ///
+    /// The instant of a spoken observation is evidence the engine judges, so a
+    /// host must never trust one supplied by a remote seat: it relays the
+    /// action stamped at its own receipt, exactly as a contest click is
+    /// stamped at the host. Every other action carries no host instant and is
+    /// returned unchanged.
+    pub fn stamped_by_host(self, now_ms: u64) -> Self {
+        match self {
+            Self::SayPhrase {
+                payment,
+                seq,
+                report,
+                ..
+            } => Self::SayPhrase {
+                payment,
+                seq,
+                at_ms: now_ms,
+                report,
+            },
+            other => other,
+        }
+    }
+
     /// Returns the enum variant name as a static string (e.g., `"CastSpell"`, `"PassPriority"`).
     /// Useful for structured logging without the full `Debug` representation.
     pub fn variant_name(&self) -> &'static str {
@@ -2131,6 +2200,7 @@ impl GameAction {
                     action: super::un_actions::UnAction::SetEnabled { .. },
                 }
                 | GameAction::SetTriggerOrderTemplate { .. }
+                | GameAction::SetLoopRecordingKey { .. }
                 | GameAction::ReorderHand { .. }
         )
     }
@@ -2144,12 +2214,11 @@ impl GameAction {
     /// capability grant authorizes the submitting connection — neither is such
     /// a choice, so controlling a player must not redirect either one.
     ///
-    /// Not `game::interaction::action_interaction_continuity`, which answers a
-    /// different question: this one decides whether an action may skip the seat
-    /// check, that one whether an action leaves an open interaction standing.
-    /// Every non-`Fresh` continuity implies this predicate (pinned by
-    /// `continuity_table_is_exhaustive_and_exact`), but not the reverse: `Debug`,
-    /// `SayGotcha` and `TouchObject` at Priority are submitter-scoped yet `Fresh`.
+    /// The non-`Fresh` entries in `game::interaction::kind_continuity` are
+    /// submitter-scoped (`continuity_table_is_exhaustive_and_exact`). At a
+    /// declaration, `SetAutoPass` can preserve the open interaction while
+    /// still requiring the normal seat check. `Debug`, `SayGotcha`, and
+    /// `TouchObject` at Priority are submitter-scoped with `Fresh` continuity.
     pub fn is_submitter_scoped(&self) -> bool {
         self.is_actor_scoped_preference()
             || matches!(
@@ -2192,11 +2261,13 @@ impl GameAction {
     }
 
     /// The payment preference carried by this action, if it is one of the
-    /// cast-family variants (CR 601.2g) or an activation (CR 602.2b).
+    /// cast-family variants (CR 601.2g) or an activation (CR 602.2b), including
+    /// a land's mana ability (CR 605.3a).
     pub(crate) fn payment_mode_mut(&mut self) -> Option<&mut CastPaymentMode> {
         match self {
             GameAction::CastSpell { payment_mode, .. }
             | GameAction::ActivateAbility { payment_mode, .. }
+            | GameAction::TapLandForMana { payment_mode, .. }
             | GameAction::CastSpellForFree { payment_mode, .. }
             | GameAction::CastSpellAsMiracle { payment_mode, .. }
             | GameAction::CastSpellAsMadness { payment_mode, .. }
@@ -2255,6 +2326,7 @@ impl GameAction {
             | Self::ChooseResolutionOptionalPaymentBranch { .. }
             | Self::DecideOptionalEffectAndRemember { .. }
             | Self::PayUnlessCost { .. }
+            | Self::SayPhrase { .. }
             | Self::ChooseUnlessCostBranch { .. }
             | Self::ChooseActivationCostBranch { .. }
             | Self::PayCombatTax { .. }
@@ -2277,6 +2349,7 @@ impl GameAction {
             | Self::SetPriorityPassingMode { .. }
             | Self::UnAction { .. }
             | Self::SetTriggerOrderTemplate { .. }
+            | Self::SetLoopRecordingKey { .. }
             | Self::ChooseCountersToRemove { .. }
             | Self::SubmitPayAmount { .. }
             | Self::ChooseX { .. }
@@ -2382,7 +2455,7 @@ impl GameAction {
                     push_related_object_id(&mut ids, *object_id);
                 }
             }
-            Self::TapLandForMana { selection } | Self::ActivateManaSource { selection } => {
+            Self::TapLandForMana { selection, .. } | Self::ActivateManaSource { selection } => {
                 push_related_object_id(&mut ids, selection.source.object_id);
             }
             Self::ChooseRemoveCounterCostDistribution { distribution } => {
@@ -2547,7 +2620,7 @@ impl GameAction {
             | GameAction::CastSpellAsMiracle { object_id, .. }
             | GameAction::CastSpellAsMadness { object_id, .. } => Some(*object_id),
             GameAction::ActivateAbility { source_id, .. } => Some(*source_id),
-            GameAction::TapLandForMana { selection } => Some(selection.source.object_id),
+            GameAction::TapLandForMana { selection, .. } => Some(selection.source.object_id),
             GameAction::ActivateManaSource { selection } => Some(selection.source.object_id),
             GameAction::UntapLandForMana { object_id } => Some(*object_id),
             // CR 118.3a: act on a pool pip, not a battlefield object.
@@ -2616,6 +2689,7 @@ impl GameAction {
             | GameAction::ChooseResolutionOptionalPaymentBranch { .. }
             | GameAction::DecideOptionalEffectAndRemember { .. }
             | GameAction::PayUnlessCost { .. }
+            | GameAction::SayPhrase { .. }
             | GameAction::ChooseUnlessCostBranch { .. }
             | GameAction::PayCombatTax { .. }
             | GameAction::ChooseDungeon { .. }
@@ -2651,6 +2725,7 @@ impl GameAction {
                 | GameAction::SetReplacementAutoChoice { .. }
             | GameAction::UnAction { .. }
             | GameAction::SetTriggerOrderTemplate { .. }
+            | GameAction::SetLoopRecordingKey { .. }
             | GameAction::AssignCombatDamage { .. }
             | GameAction::AssignBlockerDamage { .. }
             | GameAction::DistributeAmong { .. }
@@ -2962,6 +3037,7 @@ mod tests {
                         penalty: crate::types::mana::ManaSourcePenalty::None,
                         taps_for_mana: Vec::new(),
                     },
+                    payment_mode: CastPaymentMode::Auto,
                 },
                 Some(oid),
             ),
