@@ -32745,7 +32745,7 @@ mod cycling_quantity_coverage_tests {
         });
         let cycled = attribute(QuantityRef::CardsCycled {
             scope: CountScope::ScopedPlayer,
-            window: CyclingHistoryWindow::ThisTurn,
+            window: crate::types::ability::HistoryWindow::ThisTurn,
             name: None,
         });
         assert_eq!(
