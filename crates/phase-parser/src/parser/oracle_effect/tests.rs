@@ -129813,9 +129813,12 @@ fn geths_summons_corrupted_lowers_to_poisoned_opponent_graveyard_fanout() {
 /// CR 601.2c: an untargeted body does not consume the announcement qualifier,
 /// so the clause stays an honest gap rather than a live per-opponent count.
 /// Synthetic text: no printed card has a leading "for each <players> … as you
-/// cast this spell," clause with an untargeted body. The nearest printed cards
-/// are Geth's Summons (targeted body) and Lethal Exploit ("for each modified
-/// creature you controlled as you cast this spell", a trailing count).
+/// cast this spell," clause with an untargeted body, nor the qualifier-free
+/// control "For each opponent who has three or more poison counters, draw a
+/// card." The nearest printed cards are Geth's Summons (targeted body),
+/// Wurmquake ("for each opponent with three or more poison counters, you create
+/// another one of those tokens") and Lethal Exploit ("for each modified creature
+/// you controlled as you cast this spell", a trailing count).
 #[test]
 fn for_each_poisoned_opponent_as_you_cast_untargeted_body_stays_unimplemented() {
     // Reach guard: without the qualifier the same population and body parse
