@@ -1,3 +1,6 @@
+/** Card width over height (63 × 88 mm). */
+export const CARD_ASPECT = 63 / 88;
+
 /** Tilt angle in degrees for attacking/blocking creatures. */
 export const COMBAT_TILT_DEGREES = 15;
 
@@ -25,6 +28,8 @@ export const GAME_Z = {
    */
   boardOverlay: 38,
   dialogHost: 40,
+  /** The game log panel: above the board, which stays on its own layer while a card is carried. */
+  gameLog: 40,
   /** The docked desktop slim bar. Resting hand cards run on behind it. */
   slimBar: 40,
   /** A returning card: above the resting fan, behind the slim bar. */
@@ -44,6 +49,8 @@ export const GAME_Z = {
   modal: 50,
   floatingOverlay: 60,
   nestedDialog: 70,
+  mobileHandBackdrop: 90,
+  mobileHandDrawer: 91,
   debugPanel: 9999,
 } as const;
 

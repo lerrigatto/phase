@@ -37,8 +37,8 @@ use crate::types::ability::{
 use crate::types::events::GameEvent;
 use crate::types::game_state::{
     DiscardCause, GameState, PendingPlayerScopeSacrificeCompletion, PendingSimultaneousUnless,
-    SimultaneousUnlessAnswer, SimultaneousUnlessCollection, SimultaneousUnlessDelivery,
-    SimultaneousUnlessPhase, SimultaneousUnlessSeatAnswer, WaitingFor,
+    PendingUnlessEffect, SimultaneousUnlessAnswer, SimultaneousUnlessCollection,
+    SimultaneousUnlessDelivery, SimultaneousUnlessPhase, SimultaneousUnlessSeatAnswer, WaitingFor,
 };
 use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
 use crate::types::player::PlayerId;
@@ -229,7 +229,10 @@ pub(crate) fn answer_branch(
     if pool.is_empty() {
         return Ok(record_and_walk(state, SimultaneousUnlessAnswer::Declined));
     }
-    let pending_effect = Box::new(seat_instruction(carrier, seat).into());
+    let pending_effect = Box::new(PendingUnlessEffect::new(
+        seat_instruction(carrier, seat),
+        carrier.unless_pay.kind,
+    ));
     state.set_waiting_for(match branch {
         SingleChoicePayment::SacrificeOne { .. } => WaitingFor::WardSacrificeChoice {
             player: seat,
@@ -397,12 +400,19 @@ fn walk_seats(state: &mut GameState) -> WalkOutcome {
             continue;
         }
         let prompt = {
-            let carrier = state
-                .pending_simultaneous_unless
-                .as_deref()
-                .expect("checked above");
-            let collection = carrier.collection().expect("checked above");
-            seat_prompt(state, carrier, collection)
+            let choice = {
+                let carrier = state
+                    .pending_simultaneous_unless
+                    .as_deref()
+                    .expect("checked above");
+                let collection = carrier.collection().expect("checked above");
+                seat_branch_choice(state, carrier, collection)
+            };
+            choice.map(|(seat, bound, cost)| {
+                // The carrier owns seat sequencing, so the prompt names no
+                // later payer.
+                super::unless_payment_prompt(state, &bound, seat, &[], cost, None)
+            })
         };
         match prompt {
             Some(prompt) => {
@@ -427,15 +437,17 @@ fn walk_seats(state: &mut GameState) -> WalkOutcome {
     }
 }
 
-/// CR 118.12a: the current seat's unless prompt over the branches it can still
-/// pay, or `None` when it can pay none. A branch is available when its live
-/// pool is non-empty and the generic dispatch's CR 614.17b and spoken-phrase
-/// filters admit it. Declining is always offered.
-fn seat_prompt(
+/// CR 118.12a: the branches the current seat can still pay, reduced to the
+/// prompt's cost shape, or `None` when it can pay none. A branch is available
+/// when its live pool is non-empty and the generic dispatch's CR 614.17b and
+/// spoken-phrase filters admit it. Declining is always offered. Split from the
+/// prompt build so the carrier's borrow ends before the prompt authority takes
+/// its `&mut GameState` (it arms the spoken-payment instance).
+fn seat_branch_choice(
     state: &GameState,
     carrier: &PendingSimultaneousUnless,
     collection: &SimultaneousUnlessCollection,
-) -> Option<WaitingFor> {
+) -> Option<(PlayerId, ResolvedAbility, AbilityCost)> {
     let seat = collection.current_player;
     let bound = seat_instruction(carrier, seat);
     let mut available = available_branches(state, carrier, collection, &bound);
@@ -444,15 +456,7 @@ fn seat_prompt(
         1 => available.remove(0),
         _ => AbilityCost::OneOf { costs: available },
     };
-    // The carrier owns seat sequencing, so the prompt names no later payer.
-    Some(super::unless_payment_prompt(
-        state,
-        &bound,
-        seat,
-        &[],
-        cost,
-        None,
-    ))
+    Some((seat, bound, cost))
 }
 
 /// CR 118.3 + CR 118.12a: the branches of the unless cost the current seat can
@@ -470,10 +474,7 @@ fn available_branches(
         .flatten()
         .filter(|(cost, branch)| {
             !live_pool(state, carrier, collection, seat, *branch).is_empty()
-                && !crate::game::costs::resolution_cost_includes_impossible_event(
-                    state, seat, cost, bound,
-                )
-                && !crate::game::un_actions::cost_requires_unavailable_speech(state, seat, cost)
+                && crate::game::costs::unless_payment_is_choosable(state, seat, cost, bound)
         })
         .map(|(cost, _)| cost.clone())
         .collect()
@@ -658,8 +659,8 @@ fn drive_delivery_steps(
     // CR 701.9a + CR 118.12a + CR 400.7: discards, one card per step. The
     // discard node is a cost payment, so its discards are not an effect's (no
     // Library-of-Leng-class replacement; the forced-discard muzzle belongs to
-    // the choice, #11091). A pick voided since it was chosen is skipped and its
-    // instance is still paid.
+    // the choice, `costs::unless_payment_is_choosable`). A pick voided since it
+    // was chosen is skipped and its instance is still paid.
     while !delivery.discards.is_empty() {
         let (seat, pin) = delivery.discards.remove(0);
         if !crate::game::players::is_alive(state, seat) || !discard_pin_is_live(state, seat, &pin) {

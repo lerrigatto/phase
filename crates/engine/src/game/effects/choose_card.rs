@@ -78,6 +78,7 @@ pub fn resolve(
     let keep_count = change_num.min(cards.len());
 
     state.set_waiting_for(WaitingFor::DigChoice {
+        mode: crate::types::game_state::DigChoiceMode::Select,
         player: ability.controller,
         library_owner: ability.controller,
         selectable_cards: cards.clone(),
@@ -105,6 +106,7 @@ pub fn resolve(
         second_keep: None,
         prior_kept: vec![],
         constraint: None,
+        explore_completion: None,
     });
 
     events.push(GameEvent::EffectResolved {

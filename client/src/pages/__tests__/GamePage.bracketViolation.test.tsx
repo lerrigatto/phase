@@ -31,6 +31,11 @@ import { P2PGuestAdapter, P2PHostAdapter } from "../../adapter/p2p-adapter";
 import i18n from "../../i18n";
 import type { TransportConnection, TransportPeer } from "../../network/transport";
 import { WebSocketAdapter } from "../../adapter/ws-adapter";
+import {
+  getTargetsIllegalCuesSnapshot,
+  resetTargetsIllegalCues,
+  showTargetsIllegalCue,
+} from "../../animation/targetsIllegalCues";
 import { usePreferencesStore } from "../../stores/preferencesStore";
 import { useUiStore } from "../../stores/uiStore";
 import { gameObjectFactory } from "../../test/factories/gameObjectFactory";
@@ -51,6 +56,8 @@ let capturedOnP2PEvent: ((event: P2PAdapterEvent) => void) | undefined;
 let capturedServerUrl: string | undefined;
 let capturedPile: string | undefined;
 let capturedGameId: string | undefined;
+let capturedFreshAiLaunch: boolean | undefined;
+let capturedLaunchAiSeats: unknown;
 
 const {
   mockCanActForWaitingState,
@@ -100,6 +107,7 @@ const { mockMultiplayerState, mockUseMultiplayerStore } = vi.hoisted(() => {
     setActionPending: vi.fn(),
     setLatency: vi.fn(),
     clearToast: vi.fn(),
+    clearPlayerToasts: vi.fn(),
     showToast: vi.fn(),
   };
   const mockUseMultiplayerStore = Object.assign(
@@ -120,6 +128,8 @@ vi.mock("../../providers/GameProvider", () => ({
   GameProvider: ({
     children,
     gameId,
+    freshAiLaunch,
+    launchAiSeats,
     onNoDeck,
     onWsEvent,
     onP2PEvent,
@@ -130,6 +140,8 @@ vi.mock("../../providers/GameProvider", () => ({
   }: {
     children: React.ReactNode;
     gameId: string;
+    freshAiLaunch?: boolean;
+    launchAiSeats?: unknown;
     onNoDeck?: (reason?: string, bracketViolation?: boolean) => void;
     onWsEvent?: (event: WsAdapterEvent) => void;
     onP2PEvent?: (event: P2PAdapterEvent) => void;
@@ -139,6 +151,8 @@ vi.mock("../../providers/GameProvider", () => ({
     pile?: string;
   }) => {
     capturedGameId = gameId;
+    capturedFreshAiLaunch = freshAiLaunch;
+    capturedLaunchAiSeats = launchAiSeats;
     capturedOnNoDeck = onNoDeck;
     capturedOnWsEvent = onWsEvent;
     capturedOnP2PEvent = onP2PEvent;
@@ -496,6 +510,8 @@ beforeEach(() => {
   capturedOnP2PEvent = undefined;
   capturedServerUrl = undefined;
   capturedGameId = undefined;
+  capturedFreshAiLaunch = undefined;
+  capturedLaunchAiSeats = undefined;
   capturedGameMenuProps = undefined;
   storeOverrides.adapter = null;
   storeOverrides.gameState = null;
@@ -516,6 +532,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetTargetsIllegalCues();
 });
 
 describe("GamePage — cEDH bracket-violation blocking modal", () => {
@@ -604,6 +621,31 @@ describe("GamePage — cEDH bracket-violation blocking modal", () => {
 
     act(() => capturedOnWsEvent?.({ type: "reconnected", inGame: true }));
     expect(grid().className).not.toContain("tap-through-events");
+  });
+
+  it("clears targets-illegal cues when reconnecting and on unmount", () => {
+    const view = renderGamePage();
+    showTargetsIllegalCue({ key: "slot-a", objectId: 1, mode: "slot" });
+    expect(getTargetsIllegalCuesSnapshot()).toHaveLength(1);
+
+    act(() => capturedOnWsEvent?.({ type: "reconnecting", attempt: 1, maxAttempts: 3 }));
+    expect(getTargetsIllegalCuesSnapshot()).toEqual([]);
+
+    showTargetsIllegalCue({ key: "slot-b", objectId: 2, mode: "slot" });
+    expect(getTargetsIllegalCuesSnapshot()).toHaveLength(1);
+    view.unmount();
+    expect(getTargetsIllegalCuesSnapshot()).toEqual([]);
+  });
+
+  it.each([
+    { type: "opponentDisconnected" },
+    { type: "gamePaused", reason: "A player lost their connection" },
+  ] as P2PAdapterEvent[])("clears targets-illegal cues on a peer's $type", (event) => {
+    renderGamePage("/game/test-game-123?mode=p2p-host");
+    showTargetsIllegalCue({ key: "slot-a", objectId: 1, mode: "slot" });
+    expect(capturedOnP2PEvent).toBeDefined();
+    act(() => capturedOnP2PEvent?.(event));
+    expect(getTargetsIllegalCuesSnapshot()).toEqual([]);
   });
 
   it("passes Two-Headed Giant to GameProvider for a direct local URL", () => {
@@ -763,6 +805,55 @@ describe("GamePage — takeback rewind signal", () => {
       });
 
       expect(countRewinds()).toBe(rewinds);
+    }
+  });
+
+  // A refused interaction preview is asked again only when this count moves, so every way a vote
+  // can end must move it, whether or not it rewound anything.
+  it.each(["approved", "declined", "cancelled", "withdrawn"] as const)(
+    "counts a %s takeback as settled on either transport",
+    (resolution) => {
+      for (const mode of ["host", "p2p-host"] as const) {
+        cleanup();
+        renderGamePage(`/game/test-game-123?mode=${mode}`);
+        mockSetGameState.mockClear();
+        const event: TakebackEvent = { type: "takebackResolved", resolution, resolvedBy: 1 };
+
+        act(() => {
+          if (mode === "host") capturedOnWsEvent?.(event);
+          else capturedOnP2PEvent?.(event);
+        });
+
+        const settled = mockSetGameState.mock.calls.reduce((count: number, [update]) => {
+          if (typeof update !== "function") return count;
+          return (update({ rewindCount: 0, previewRetryCount: count }) as { previewRetryCount?: number })
+            .previewRetryCount ?? count;
+        }, 0);
+        expect(settled).toBe(1);
+      }
+    },
+  );
+});
+
+describe("GamePage — paused play resumed", () => {
+  // The authority refuses interaction previews while play is paused and publishes no board when
+  // it resumes, so a refused preview is asked again only when this count moves.
+  it("counts a resume as a preview retry on either transport", () => {
+    for (const mode of ["host", "p2p-host"] as const) {
+      cleanup();
+      renderGamePage(`/game/test-game-123?mode=${mode}`);
+      mockSetGameState.mockClear();
+
+      act(() => {
+        if (mode === "host") capturedOnWsEvent?.({ type: "gameResumed" });
+        else capturedOnP2PEvent?.({ type: "gameResumed" });
+      });
+
+      const retries = mockSetGameState.mock.calls.reduce((count: number, [update]) => {
+        if (typeof update !== "function") return count;
+        return (update({ previewRetryCount: count }) as { previewRetryCount?: number }).previewRetryCount ?? count;
+      }, 0);
+      expect(retries).toBe(1);
     }
   });
 });
@@ -2044,7 +2135,13 @@ describe("GamePage — rematch preserves the format the game was played with", (
     MotionGlobalConfig.skipAnimations = false;
   });
 
-  it("hands the engine's own format config to the new game", async () => {
+  it("hands the launch's AI seats from router state to the provider", () => {
+    const aiSeats = [{ difficulty: "Hard", deckId: "precon:x" }];
+    renderGamePage({ pathname: "/game/launched", search: "?mode=ai", state: { aiSeats } });
+    expect(capturedLaunchAiSeats).toEqual(aiSeats);
+  });
+
+  it.each(["", "&source=multiplayer"])("hands the engine's own format config to the new game %s", async (source) => {
     const user = userEvent.setup();
     // A Commander game played at 25 life rather than the format's 40.
     storeOverrides.gameState = gameStateFactory.withPlayers(0, 1).build({
@@ -2052,7 +2149,7 @@ describe("GamePage — rematch preserves the format the game was played with", (
     });
     storeOverrides.waitingFor = { type: "GameOver", data: { winner: 0 } };
 
-    renderGamePage("/game/old-game-id?mode=ai&format=Commander");
+    renderGamePage("/game/old-game-id?mode=ai&format=Commander" + source);
 
     await user.click(await screen.findByRole("button", { name: "Rematch" }));
 
@@ -2061,6 +2158,8 @@ describe("GamePage — rematch preserves the format the game was played with", (
     // `FORMAT_DEFAULTS` is a Proxy in this suite, so a lost hand-over surfaces
     // as `undefined` here rather than as the real 40.
     expect(capturedFormatConfig?.starting_life).toBe(25);
+    expect(capturedGameId).not.toBe("old-game-id");
+    expect(capturedFreshAiLaunch).toBe(true);
   });
 
   // A resumed game's URL carries neither `match` nor `loop`.
