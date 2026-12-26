@@ -129818,6 +129818,20 @@ fn geths_summons_corrupted_lowers_to_poisoned_opponent_graveyard_fanout() {
 /// creature you controlled as you cast this spell", a trailing count).
 #[test]
 fn for_each_poisoned_opponent_as_you_cast_untargeted_body_stays_unimplemented() {
+    // Reach guard: without the qualifier the same population and body parse
+    // cleanly, so the gap below comes from the kept qualifier, not from the
+    // poisoned-opponent population failing to parse.
+    let control = parse_oracle_text(
+        "For each opponent who has three or more poison counters, draw a card.",
+        "Announce Lock Control",
+        &[],
+        &["Sorcery".into()],
+        &[],
+    );
+    assert!(
+        outer_gap_names(&control).is_empty(),
+        "the poisoned-opponent population must parse without the qualifier"
+    );
     let parsed = parse_oracle_text(
         "For each opponent who has three or more poison counters as you cast this spell, draw a card.",
         "Announce Lock Negative",

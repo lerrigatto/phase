@@ -6985,7 +6985,9 @@ pub(crate) fn strip_for_each_prefix_with_difference(
 /// opponent-relation player count and the body declares an optional single
 /// target, so an untargeted body keeps the qualifier (and its honest gap).
 pub(super) fn strip_target_fanout_announce_lock(text: &str) -> Option<String> {
-    let lower = text.to_lowercase();
+    // `to_ascii_lowercase` is length-preserving, so the head offsets found in the
+    // lowercase copy transfer to the original-case slice returned below.
+    let lower = text.to_ascii_lowercase();
     let ((lead_len, head_len), body) = nom_on_lower(text, &lower, |i| {
         let (after_lead, _) = tag::<_, _, OracleError<'_>>("for each ").parse(i)?;
         let (body, head) = map_parser(
