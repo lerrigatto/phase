@@ -618,9 +618,10 @@ to target creature this turn, that source deals that damage to you instead.";
 const COLOSSAL_DREADMAW_ORACLE: &str = "Trample (This creature can deal excess combat damage to \
 the player or planeswalker it's attacking.)";
 
-/// R10d: one source's two combat damage legs to one player in one step fold
-/// into one summed batch entry (CR 510.2), while each leg writes its own
-/// damage record. P0's Jade Monolith redirects the Colossal Dreadmaw's lethal
+/// R10d: one source's two combat damage legs to one player in one step
+/// converge into one damage event once their replacements settle (CR 510.2 +
+/// CR 120.4b), so the batch carries one summed entry and one damage record.
+/// P0's Jade Monolith redirects the Colossal Dreadmaw's lethal
 /// share to P0's blocking Wall onto P0 (CR 614.1a), and the trample excess
 /// also goes to P0 (CR 702.19b). P0 then takes the Dreadmaw with Ray of
 /// Command; "that opponent" is still P1, the controller at the damage event
@@ -689,11 +690,10 @@ fn norns_decree_stolen_trampler_with_redirected_share_still_poisons_the_attackin
         .map(|record| record.amount)
         .collect();
     assert_eq!(
-        legs.len(),
-        2,
-        "reach guard: each leg wrote its own record: {legs:?}"
+        legs,
+        [6],
+        "reach guard: the converged legs wrote one summed record"
     );
-    assert_eq!(legs.iter().sum::<u32>(), 6);
     let summed = runner.state().stack.iter().any(|entry| {
         matches!(
             &entry.kind,
