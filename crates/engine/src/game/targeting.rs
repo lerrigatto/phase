@@ -3409,10 +3409,11 @@ fn shared_event_source_controller(state: &GameState, event: &GameEvent) -> Optio
 /// CR 510.2 + CR 608.2h: the controller of a combat damage source as of the
 /// damage event, read from the damage record snapshotted when the damage was
 /// dealt; a later control change (Ray of Command) does not move "that
-/// opponent". The batched event folds one source's legs to one player in one
-/// step (a redirected blocker share plus trample excess) into a single summed
-/// entry while each leg writes its own record, so the lookup matches source
-/// incarnation, player and combat class but not the amount; the newest such
+/// opponent". One source's legs to one player in one step (a redirected
+/// blocker share plus trample excess) converge into one damage event once
+/// their replacements settle (CR 510.2 + CR 120.4b), so the batch entry and
+/// the record carry the same summed amount. The lookup matches source
+/// incarnation, player and combat class, not the amount, and the newest such
 /// record wins. Without a record (a legacy event), the incarnation read, else
 /// last-known information.
 pub(crate) fn combat_damage_source_controller(
