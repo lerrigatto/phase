@@ -10320,8 +10320,9 @@ pub(crate) fn per_player_target_fanout_population(
 /// CR 601.2c: once the number of targets is determined it doesn't change, even if the
 /// information used to determine it does. A fanout population defined by a
 /// player attribute is fixed at announcement, so the instruction resolves once
-/// over its announced targets. CR 800.4a: an Opponent/All population changes
-/// only when a player leaves the game; while any opponent remains the live count
+/// over its announced targets. CR 800.4: multiplayer games can continue after
+/// players leave, so an Opponent/All population changes only when a player
+/// leaves the game; while any opponent remains the live count
 /// stays at least 1, so every announced target is still acted on and only the
 /// number of repetitions of the same instruction differs, so the live repeat
 /// count is left in place for those (residual: repeated repetitions).

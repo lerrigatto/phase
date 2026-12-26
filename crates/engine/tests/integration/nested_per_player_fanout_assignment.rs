@@ -53,6 +53,8 @@ struct Prompt {
 struct Announcement {
     prompts: Vec<Prompt>,
     events: Vec<GameEvent>,
+    /// How many optional additional costs (CR 702.33a kicker) were offered and declined.
+    optional_costs_declined: usize,
 }
 
 /// Answers every target prompt with the first of `wanted` it offers (or no
@@ -62,6 +64,7 @@ fn announce(runner: &mut GameRunner, first: GameAction, wanted: &[ObjectId]) -> 
     let mut announcement = Announcement {
         prompts: Vec::new(),
         events: runner.act(first).expect("the announcement starts").events,
+        optional_costs_declined: 0,
     };
     for _ in 0..16 {
         let action = match runner.state().waiting_for.clone() {
@@ -78,7 +81,10 @@ fn announce(runner: &mut GameRunner, first: GameAction, wanted: &[ObjectId]) -> 
                 GameAction::ChooseTarget { target: pick }
             }
             // CR 702.33a: the kicker is an optional additional cost; decline it.
-            WaitingFor::OptionalCostChoice { .. } => GameAction::DecideOptionalCost { index: 1 },
+            WaitingFor::OptionalCostChoice { .. } => {
+                announcement.optional_costs_declined += 1;
+                GameAction::DecideOptionalCost { index: 1 }
+            }
             WaitingFor::Priority { .. } => {
                 assert!(
                     !runner.state().stack.is_empty(),
@@ -270,7 +276,9 @@ fn unkicked_mega_flare_announces_the_opponent_seat() {
     let chosen = scenario.add_creature(P1, "P1 3/3", 3, 3).id();
     let other = scenario.add_creature(P1, "P1 2/2", 2, 2).id();
     let mut runner = scenario.build();
-    for _ in 0..3 {
+    // Enough mana for the kicker too ({2}{R} + {3}{R}{R}), so the optional cost is
+    // actually offered and the test's decline is what makes the spell unkicked.
+    for _ in 0..8 {
         runner
             .state_mut()
             .add_mana_to_pool(P0, ManaUnit::new(ManaType::Red, ObjectId(0), false, vec![]));
@@ -288,6 +296,11 @@ fn unkicked_mega_flare_announces_the_opponent_seat() {
         &[chosen],
     );
 
+    // Reach: the kicker prompt was offered and declined, so the unkicked branch is taken.
+    assert_eq!(
+        announced.optional_costs_declined, 1,
+        "reach: Mega Flare's kicker was offered and declined (CR 702.33a)"
+    );
     assert_eq!(announced.prompts.len(), 1, "one seat, one object prompt");
     let offered = &announced.prompts[0].offered;
     assert!(
@@ -319,6 +332,6 @@ fn unkicked_mega_flare_announces_the_opponent_seat() {
             .battlefield
             .iter()
             .any(|id| runner.state().objects[id].name.contains("Dragon")),
-        "reach: the unkicked path was taken"
+        "unkicked, so no Dragon token is created"
     );
 }
