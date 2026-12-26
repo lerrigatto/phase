@@ -15,6 +15,8 @@ mod logging;
 mod metrics;
 mod persistence;
 #[cfg(test)]
+mod seat_removal_tests;
+#[cfg(test)]
 mod socket_bootstrap_audit_tests;
 mod socket_control;
 mod socket_decode;
@@ -65,6 +67,7 @@ use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
 use engine::types::game_state::{GameState, TrustedGameStateEnvelope};
 use engine::types::interaction::{InteractionPreviewRequest, InteractionSubmission};
+use engine::types::js_safe_json;
 use engine::types::player::PlayerId;
 use engine::types::GameLogEntry;
 use http::{HeaderMap, HeaderValue};
@@ -114,8 +117,8 @@ use server_core::resolve_deck;
 use server_core::seat_mutation_wire_guard::guard_seat_mutation;
 use server_core::session::ActionResult;
 use server_core::session::{
-    AiRunOutcome, AiTransition, CreateGameError, DecisionSnapshot, FullRuntime, GameSession,
-    HandledAction, HostingMode, PreviewRefusal, SessionActionError, SessionManager,
+    AiRunOutcome, AiTransition, CreateGameError, DecisionSnapshot, EndedGame, FullRuntime,
+    GameSession, HandledAction, HostingMode, PreviewRefusal, SessionActionError, SessionManager,
 };
 use server_core::spectator_wire_guard::{
     guard_draft_spectator_capacity, guard_game_spectator_capacity, guard_spectate_draft,
@@ -210,11 +213,17 @@ impl StaleSessionReaper {
     /// runs after the refresh or the retries and spares every code still
     /// failing. With a match context, each pod refreshed or restored then
     /// runs its match step, and a restored pod is settled first.
+    ///
+    /// `hosted` names the live hosted tables. One can stand idle for longer
+    /// than the retention window while an entrant waits for their opponent, so
+    /// their rows are renewed before the stale delete. If that fails, the
+    /// delete waits for a later tick rather than delete them.
     async fn cleanup_if_due(
         &mut self,
         scheduler: &fifo_scheduler::FifoScheduler,
         matches: Option<&fifo_scheduler::FifoMatchContext>,
         game_db: &persistence::GameDb,
+        hosted: &[server_core::HostedTable],
     ) {
         let now = tokio::time::Instant::now();
         let delete_due = self
@@ -290,7 +299,11 @@ impl StaleSessionReaper {
         }
 
         let spared: Vec<&str> = self.failed.keys().map(String::as_str).collect();
-        match game_db.delete_stale(persistence::PERSISTED_SESSION_MAX_AGE_SECS, &spared) {
+        match game_db
+            .renew_full_sessions(hosted.iter().map(|table| &table.key))
+            .and_then(|()| {
+                game_db.delete_stale(persistence::PERSISTED_SESSION_MAX_AGE_SECS, &spared)
+            }) {
             Ok(deleted) => {
                 self.last_success = Some(now);
                 if deleted > 0 {
@@ -341,8 +354,9 @@ async fn run_background_reaper(
         if let Some(matches) = draft_matches.as_ref() {
             fifo_scheduler::step_owing_pods(&scheduler, matches).await;
         }
+        let hosted = bg_tournament_hosting.lock().await.tables();
         stale_session_reaper
-            .cleanup_if_due(&scheduler, draft_matches.as_ref(), &bg_game_db)
+            .cleanup_if_due(&scheduler, draft_matches.as_ref(), &bg_game_db, &hosted)
             .await;
 
         let draft_settlement = draft_matches.as_ref().map(|matches| DraftSettlement {
@@ -358,6 +372,19 @@ async fn run_background_reaper(
             &bg_game_db,
             &bg_tournament_hosting,
             draft_settlement.as_ref(),
+        )
+        .await;
+
+        sweep_hosted_tables(
+            &bg_state,
+            &bg_connections,
+            &bg_game_spectators,
+            &bg_lobby,
+            &bg_lobby_subs,
+            &bg_tournament_hosting,
+            &bg_game_db,
+            Instant::now(),
+            &SysEnv,
         )
         .await;
 
@@ -395,8 +422,10 @@ async fn run_background_reaper(
             &bg_game_spectators,
             &bg_state,
             &bg_tournament_hosting,
+            &bg_game_db,
             &lobby_sweep,
             routes,
+            &SysEnv,
         )
         .await;
 
@@ -422,6 +451,7 @@ async fn run_background_reaper(
                     &code,
                     TournamentSpawnSource::PendingRehost,
                     &bg_lobby,
+                    &bg_lobby_subs,
                     &bg_state,
                     &config.db,
                     &config.combos,
@@ -457,6 +487,7 @@ async fn sweep_full_disconnect_expiry(
     tournament_hosting: &SharedTournamentHosting,
     draft: Option<&DraftSettlement>,
 ) {
+    stand_down_out_seats(state, connections).await;
     let Some((expired, terminals)) =
         prepare_full_disconnect_expiry(state, game_db, tournament_hosting, draft).await
     else {
@@ -488,9 +519,14 @@ async fn prepare_full_disconnect_expiry(
 ) -> Option<(Vec<ExpiredDisconnect>, DisconnectTerminals)> {
     // Check reconnect grace period expiry. The read is non-destructive:
     // a code this tick cannot act on is reported again by the next one.
+    // Hosted tournament tables are left out: a lapse there can decide a
+    // match, which is `sweep_hosted_tables`'s call.
     let expired = {
+        let hosting = tournament_hosting.lock().await;
         let mgr = state.lock().await;
-        observe_expired_disconnects(&mgr)
+        let mut expired = observe_expired_disconnects(&mgr);
+        expired.retain(|game| hosting.tournament_for_game_code(&game.game_code).is_none());
+        expired
     };
     if expired.is_empty() {
         return None;
@@ -986,7 +1022,7 @@ async fn restore_drafts_then_clean(
         reaper.failed.insert(code.clone(), RowRetry::Restore);
     }
     reaper
-        .cleanup_if_due(scheduler, None, &scheduler.game_db)
+        .cleanup_if_due(scheduler, None, &scheduler.game_db, &[])
         .await;
     report
 }
@@ -1003,23 +1039,51 @@ enum RestoredFullStartup {
 
 /// The startup Full restore: every active Full row is restored, its
 /// optional automation resume committed or its ended game terminalized, and
-/// each active game published with its seats' reconnect grace started. Runs
-/// after the draft restore; the restored pods' settlement follows it.
-async fn restore_full_sessions(
+/// each active game published with its seats' reconnect grace started and
+/// its live timed spoken payment re-armed. Runs after the draft restore; the
+/// restored pods' settlement follows it.
+///
+/// Tournaments live in memory, so a restart has ended every event. A hosted
+/// table's generation carries its durable origin, read with its snapshot, and
+/// such a table is never resumed, terminalized with its own result or given an
+/// ordinary game's reconnect grace or lobby entry: it is restored and bound in
+/// the hosting manager again with no event behind it, so the hosted sweep,
+/// which [`retire_restored_hosted_tables`] runs before the server serves, ends
+/// it with no result through the hosted-result handoff, as it does a table
+/// whose event ended in this process. Until that retirement lands, a returning
+/// entrant can attach to it, as in the same process; any end it reaches goes
+/// through the same handoff, with no result.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn restore_full_sessions(
     state: &SharedState,
     lobby: &SharedLobby,
     game_db: &SharedGameDb,
     db: &SharedDb,
     combos: &SharedComboTable,
+    server_context: &ServerContext,
+    draft_sessions: &SharedDraftState,
+    tournament_hosting: &SharedTournamentHosting,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
+    draft_spectators: &SharedDraftSpectators,
+    lobby_subscribers: &SharedLobbySubscribers,
 ) {
-    match game_db.load_active_full_sessions() {
+    match game_db.load_restorable_full_sessions() {
         Ok(persisted_games) => {
+            // Startup order, before anything else runs: registry → lobby →
+            // hosting. The registry is held across both only here, where no
+            // route can run yet.
             let mut mgr = state.lock().await;
             let mut lob_guard = lobby.lock().await;
+            let mut hosting = tournament_hosting.lock().await;
             let lob = lob_guard.lobby_mut();
             let mut restored = 0u32;
+            // Timed spoken payments restored mid-window. Their lapse is
+            // observed on the server's clock, so it is re-armed here: a
+            // payer who never reconnects must still see it lapse.
+            let mut restored_expiries = Vec::new();
 
-            for snapshot in persisted_games {
+            for persistence::RestorableFullSession { snapshot, hosted } in persisted_games {
                 // The reader already decoded this value; re-serializing it
                 // and decoding it again would drop `deck_pools`, which is
                 // `skip_serializing`, and still return `Ok`.
@@ -1034,13 +1098,34 @@ async fn restore_full_sessions(
                         // The column's own string, so the first persist
                         // after a restart re-serializes nothing.
                         session.seed_deck_pools_encoding(snapshot.deck_pools_json);
+                        if let Some(origin) = hosted {
+                            match restore_hosted_table_for_retirement(&mut mgr, &runtime, session) {
+                                Ok(()) => {
+                                    hosting.bind(
+                                        &origin.tournament_code,
+                                        origin.pairing_id,
+                                        runtime.key.clone(),
+                                        Vec::new(),
+                                    );
+                                    info!(game = %game_code, "restored a hosted table for retirement");
+                                }
+                                Err(error) => {
+                                    warn!(game = %game_code, %error, "restored hosted table remains private for recovery");
+                                }
+                            }
+                            continue;
+                        }
                         match finish_restored_full_startup(&mut mgr, game_db, &runtime, session) {
                             Ok(RestoredFullStartup::Terminal) => {
                                 info!(game = %game_code, "terminalized restored Full session");
                             }
                             Ok(RestoredFullStartup::Active) => {
+                                let expiry = restored_say_phrase_expiry(&mut mgr, game_code);
                                 publish_restored_full_session(&mut mgr, lob, game_code);
                                 restored += 1;
+                                if expiry.is_some() {
+                                    restored_expiries.push((game_code.clone(), expiry));
+                                }
                             }
                             Err(error) => {
                                 warn!(game = %game_code, %error, "restored Full session remains private for recovery");
@@ -1058,6 +1143,27 @@ async fn restore_full_sessions(
             // could read nothing print the same count and are told apart
             // by the warn below.
             info!(count = restored, "restored active games from disk");
+            drop(hosting);
+            drop(lob_guard);
+            drop(mgr);
+            for (game_code, expiry) in restored_expiries {
+                schedule_say_phrase_expiry(
+                    expiry,
+                    &server_context.game_executor,
+                    state,
+                    db,
+                    draft_sessions,
+                    lobby,
+                    tournament_hosting,
+                    connections,
+                    game_db,
+                    game_spectators,
+                    &game_code,
+                    draft_spectators,
+                    lobby_subscribers,
+                    combos,
+                );
+            }
             match game_db.count_legacy_full_sessions() {
                 Ok(0) => {}
                 Ok(dropped) => warn!(
@@ -1081,8 +1187,9 @@ async fn restore_full_sessions(
 /// `SessionManager::restore_session` deliberately happens before the resume:
 /// it re-stamps process-owned hosting policy and revokes a persisted debug
 /// capability before the engine can make another transition. The session stays
-/// private behind the manager lock throughout. A changed non-terminal resume
-/// must win the database revision fence synchronously; an ended game uses the
+/// private behind the manager lock throughout. Contest settlement and stack
+/// automation changes must win the database revision fence synchronously
+/// before a non-terminal game becomes active. An ended game uses the
 /// same terminal transaction as a live Full game. Only an active result keeps
 /// the private insertion; failures leave the retained row for recovery and a
 /// terminal outcome leaves only its durable delivery artifact.
@@ -1098,7 +1205,8 @@ fn finish_restored_full_startup(
             "restored Full session game code does not match its persistence key".to_string(),
         );
     }
-    manager.restore_session(session);
+    let had_contest = session.contest_active();
+    manager.restore_session(session)?;
 
     let completion = (|| {
         // Restore-window access, two statements after `restore_session`: the
@@ -1126,7 +1234,7 @@ fn finish_restored_full_startup(
             return Ok(RestoredFullStartup::Terminal);
         }
 
-        if resumed.state_revision.is_some() {
+        if had_contest || resumed.state_revision.is_some() {
             let post_resume = session
                 .full_persist_snapshot()
                 .expect("restored Full session remains runtime-bound");
@@ -1150,6 +1258,20 @@ fn finish_restored_full_startup(
         manager.remove_game(&game_code);
     }
     completion
+}
+
+/// The live timed spoken payment of a session the startup pass just restored,
+/// read after `finish_restored_full_startup` so a resumed stack automation has
+/// already run. The caller re-arms it once the shared server state exists: the
+/// lapse is observed on the server's clock, so a payer who never reconnects
+/// still sees the payment lapse.
+fn restored_say_phrase_expiry(
+    manager: &mut SessionManager,
+    game_code: &str,
+) -> Option<SayPhraseExpiryClaim> {
+    manager
+        .session_exclusive(game_code)
+        .and_then(claim_say_phrase_expiry)
 }
 
 async fn reserve_lobby_subscriber_slot(
@@ -1501,6 +1623,7 @@ fn build_state_update_message(
         derived,
         viewer_interaction,
         rewind_targets,
+        saying: source.saying,
     }
 }
 
@@ -1589,6 +1712,7 @@ fn build_spectator_state_update_message(
         // takes a raw state rather than a session, so `rewind_options()` is
         // not even in scope here.
         rewind_targets: Vec::new(),
+        saying: false,
     })
 }
 
@@ -1643,16 +1767,14 @@ struct ServerContext {
     /// Shared by every game and application encoder; transport control never
     /// waits for a compute permit.
     game_executor: game_executor::GameExecutor,
-    /// Fences automatic hosted-tournament-match spawning until the 2c
-    /// seat-delivery slice lands. Default `false` in production: without
-    /// delivery, a spawned hosted game is never attached to (seats stay
-    /// disconnected, no credentials delivered, no lobby listing) and so no
-    /// ordinary expiry path reclaims it — auto-spawning would let accepted
-    /// tournament actions fill the shared game ceiling with unjoinable games
-    /// (PR #11277 availability finding). The spawn machinery (`maybe_spawn_
-    /// tournament_matches`, the readiness/bind/host/teardown path, the
-    /// background re-host) stays live and tested behind this flag; 2c enables
-    /// it alongside seat delivery and bounded unclaimed-session reclamation.
+    /// Whether accepted tournament actions and the background re-host spawn
+    /// hosted tournament games. Production decides it in
+    /// [`hosts_tournament_tables`]; turning it off is the kill switch, which
+    /// leaves every new pairing manually reported. The default
+    /// is off, so a context built without a decision never spends the shared
+    /// game ceiling on tournament tables. Entrants reach a spawned table
+    /// through `ClaimHostedSeat`, and [`sweep_hosted_tables`] closes the ones
+    /// nobody claims.
     hosted_match_spawning: bool,
 }
 
@@ -1938,9 +2060,14 @@ fn fatal_startup(message: impl std::fmt::Display) -> ! {
 }
 
 /// Per-socket state tracking which game/player this connection belongs to.
+#[derive(Default)]
 struct SocketIdentity {
     game_code: Option<String>,
-    player_id: Option<PlayerId>,
+    /// The seat this socket attached at. The host can remove a lower seat before
+    /// the game starts, which gives the player a new number, so only the host's
+    /// own seat is permanent: read any other through
+    /// [`current_full_seat_while_state_locked`].
+    attached_seat: Option<PlayerId>,
     player_token: Option<String>,
     lobby_subscribed: bool,
     /// Span for field inheritance — all events within this connection inherit game + player fields.
@@ -2178,6 +2305,7 @@ fn reject_if_disabled(msg: &ClientMessage, mode: ServerMode) -> Option<&'static 
         | ClientMessage::PreviewInteraction { .. }
         | ClientMessage::PreviewManaPayment { .. }
         | ClientMessage::ExportAuthoritativeState
+        | ClientMessage::SayPhraseExpiry { .. }
         | ClientMessage::ResyncState
         | ClientMessage::Reconnect { .. }
         | ClientMessage::AbandonGame
@@ -2322,15 +2450,21 @@ fn client_forbidden_draft_action_reason(action: &draft_core::types::DraftAction)
 
 impl SocketIdentity {
     /// Set identity and create a tracing span for field inheritance.
-    fn set_session(&mut self, game_code: String, player_id: PlayerId, player_token: String) {
+    fn set_session(&mut self, game_code: String, attached_seat: PlayerId, player_token: String) {
         self.session_span = Some(tracing::info_span!(
             "game_session",
             game = %game_code,
-            player = ?player_id,
+            player = ?attached_seat,
         ));
         self.game_code = Some(game_code);
-        self.player_id = Some(player_id);
+        self.attached_seat = Some(attached_seat);
         self.player_token = Some(player_token);
+    }
+
+    /// Whether this socket attached at the host's seat. That seat is never
+    /// removed and no other player is ever moved to it.
+    fn is_host(&self) -> bool {
+        self.attached_seat == Some(PlayerId(0))
     }
 
     /// Project the shell's per-socket identity into the broker's [`ConnState`]
@@ -2376,14 +2510,11 @@ impl SocketIdentity {
             .map_or("", |h| h.build_commit.as_str())
     }
 
-    /// The Full-game seat claimed by this socket. A complete triple is required
-    /// before the socket can exercise a seat-scoped capability.
-    fn full_seat(&self) -> Option<(&str, PlayerId, &str)> {
-        Some((
-            self.game_code.as_deref()?,
-            self.player_id?,
-            self.player_token.as_deref()?,
-        ))
+    /// The game and player token of the Full-game seat claimed by this socket.
+    /// Both are required before the socket can exercise a seat-scoped
+    /// capability; the session says which seat the token holds now.
+    fn full_seat(&self) -> Option<(&str, &str)> {
+        Some((self.game_code.as_deref()?, self.player_token.as_deref()?))
     }
 
     /// The draft seat claimed by this socket. A complete triple is required
@@ -2410,6 +2541,9 @@ enum FullSocketAuthority {
     FreshSocket,
     /// Requires the identity's seat to still own its sender-map entry.
     CurrentSeat,
+    /// [`Self::CurrentSeat`], or the host of the ended local game this instance
+    /// retains, whose sender-map entry left with its session.
+    CurrentSeatOrEndedHost,
     /// A fresh socket may reconnect; an attached socket may only renew its
     /// exact current seat.
     Reconnect,
@@ -2476,7 +2610,7 @@ fn full_socket_authority(message: &ClientMessage) -> FullSocketAuthority {
         | ClientMessage::ContestClick { .. }
         | ClientMessage::PreviewInteraction { .. }
         | ClientMessage::PreviewManaPayment { .. }
-        | ClientMessage::ExportAuthoritativeState
+        | ClientMessage::SayPhraseExpiry { .. }
         | ClientMessage::AbandonGame
         | ClientMessage::SeatMutate { .. }
         | ClientMessage::Concede
@@ -2485,6 +2619,8 @@ fn full_socket_authority(message: &ClientMessage) -> FullSocketAuthority {
         | ClientMessage::RespondTakeback { .. }
         | ClientMessage::CancelTakeback
         | ClientMessage::Emote { .. } => FullSocketAuthority::CurrentSeat,
+
+        ClientMessage::ExportAuthoritativeState => FullSocketAuthority::CurrentSeatOrEndedHost,
 
         ClientMessage::Reconnect { .. } => FullSocketAuthority::Reconnect,
     }
@@ -2538,6 +2674,12 @@ fn draft_socket_admission_rejection(
 /// > `draft_sessions` -> one `GameSession` -> `sessions` (the registry) ->
 /// > `lobby` -> `connections` -> `game_spectators` -> `draft_spectators` ->
 /// > `lobby_subscribers`.
+/// >
+/// > Hosted tournament tables add one branch: `lobby` -> `tournament_hosting`
+/// > -> the registry, which a spawn holds together. So at run time nothing may
+/// > wait for `lobby` or `tournament_hosting` while holding the registry; the
+/// > `sessions` -> `lobby` -> `tournament_hosting` nesting is for startup
+/// > restore only, before any task can spawn a table.
 /// >
 /// > Draft projection and spectator registration hold `draft_sessions` through
 /// > their enqueue cutover, then take `draft_spectators`; spectator guards never
@@ -2727,10 +2869,13 @@ async fn admit_seat_return_while_session_locked(
     player: PlayerId,
     received_at: Instant,
 ) -> Result<(), String> {
-    let outcome = state
-        .lock()
-        .await
-        .attempt_reconnect(&session.game_code, player, received_at);
+    let outcome = {
+        let mut registry = state.lock().await;
+        if session.is_out_of_running_game(player) {
+            registry.reconnect.consume(&session.game_code, player);
+        }
+        registry.attempt_reconnect(&session.game_code, player, received_at)
+    };
     match outcome {
         // `NotFound` means the player was never marked disconnected, which has
         // always been allowed to reconnect anyway.
@@ -2787,10 +2932,51 @@ async fn abort_unpublished_full_admission(
     notify_full_seat_disconnect(session, player, grace, disconnected_at, &peers);
 }
 
-fn full_seat_matches_session(session: &GameSession, identity: &SocketIdentity) -> bool {
-    identity.full_seat().is_some_and(|(code, player, token)| {
-        session.game_code == code && session.player_for_token(token) == Some(player)
-    })
+/// The seat this socket's token holds in `session` now, whatever seat it
+/// attached at.
+fn full_seat_in_session(session: &GameSession, identity: &SocketIdentity) -> Option<PlayerId> {
+    let (code, token) = identity.full_seat()?;
+    if session.game_code != code {
+        return None;
+    }
+    session.player_for_token(token)
+}
+
+/// The seat the player at `old_seat` holds after a seat edit, `None` once they
+/// hold none. `tokens_before` are the seats' tokens before it.
+fn seat_after_edit(
+    tokens_before: &[String],
+    session: &GameSession,
+    old_seat: PlayerId,
+) -> Option<PlayerId> {
+    tokens_before
+        .get(usize::from(old_seat.0))
+        .and_then(|token| session.player_for_token(token))
+}
+
+/// Moves every route to the seat its player holds after a seat edit
+/// ([`seat_after_edit`]), called with the session guard that made the edit. A
+/// route whose token no longer holds a seat is dropped: it can pass no authority
+/// check, and its old key may now be another player's. Returns the new seats of
+/// the players who moved.
+fn reseat_full_senders(
+    players: &mut HashMap<PlayerId, socket_mailbox::Sender>,
+    tokens_before: &[String],
+    session: &GameSession,
+) -> Vec<PlayerId> {
+    let mut moved = Vec::new();
+    // Rebuilt from an empty map, so a route cannot overwrite one that has yet
+    // to move out of its way.
+    for (old_seat, sender) in std::mem::take(players) {
+        let Some(seat) = seat_after_edit(tokens_before, session, old_seat) else {
+            continue;
+        };
+        if seat != old_seat {
+            moved.push(seat);
+        }
+        players.insert(seat, sender);
+    }
+    moved
 }
 
 fn full_sender_matches(
@@ -2805,7 +2991,8 @@ fn full_sender_matches(
         .is_some_and(|sender| sender.same_channel(tx))
 }
 
-/// Verifies a Full seat while the caller already owns this game's session lock.
+/// Verifies a Full seat while the caller already owns this game's session lock,
+/// and returns the seat the socket's player holds now.
 ///
 /// This is the authority linearization point for every state mutation: the
 /// token resolves against the exact `GameSession` being mutated — the guard
@@ -2816,28 +3003,35 @@ fn full_sender_matches(
 /// transition they describe, and they take only `lobby` and `lobby_subscribers`,
 /// which the declared order places below it.
 ///
-/// **The sender-map half is not covered by the session guard.** The reaper's
-/// the disconnect sweep, the lobby-expiry sweep's
-/// `ExpiredLobbyRoutes::prune`, the seat-mutate arm's kicked-seat removal and
+/// **The sender-map half is not covered by the session guard.** The
+/// disconnect sweep, the lobby-expiry sweep's `ExpiredLobbyRoutes::prune` and
 /// the abandon arm's own route teardowns all write a game's `connections`
 /// entry outside it, and the lobby-expiry sweep in particular prunes a
 /// *started, still-live* game's entry after refusing to retire it. That is why
 /// the abandon path keeps both of its authority checks rather than collapsing
-/// them into one.
+/// them into one. The seat-mutate arm writes the entry under the guard that
+/// made its edit, so a seat read here and its route always agree.
+async fn current_full_seat_while_state_locked(
+    session: &GameSession,
+    connections: &SharedConnections,
+    identity: &SocketIdentity,
+    tx: &crate::socket_mailbox::Sender,
+) -> Option<PlayerId> {
+    let seat = full_seat_in_session(session, identity)?;
+    let conns = connections.lock().await;
+    full_sender_matches(&conns, &session.game_code, seat, tx).then_some(seat)
+}
+
+/// [`current_full_seat_while_state_locked`] for a caller that needs no seat.
 async fn full_socket_is_current_while_state_locked(
     session: &GameSession,
     connections: &SharedConnections,
     identity: &SocketIdentity,
     tx: &crate::socket_mailbox::Sender,
 ) -> bool {
-    let Some((game_code, player_id, _)) = identity.full_seat() else {
-        return false;
-    };
-    if !full_seat_matches_session(session, identity) {
-        return false;
-    }
-    let conns = connections.lock().await;
-    full_sender_matches(&conns, game_code, player_id, tx)
+    current_full_seat_while_state_locked(session, connections, identity, tx)
+        .await
+        .is_some()
 }
 
 /// A pre-dispatch rejection fast path. It improves stale-socket feedback, but
@@ -2849,7 +3043,7 @@ async fn full_socket_is_current_preflight(
     identity: &SocketIdentity,
     tx: &crate::socket_mailbox::Sender,
 ) -> bool {
-    let Some((game_code, _, _)) = identity.full_seat() else {
+    let Some((game_code, _)) = identity.full_seat() else {
         return false;
     };
     // An absent game answered `false` here at base, through the registry
@@ -2927,8 +3121,14 @@ async fn full_socket_authority_rejection(
                 None
             }
         }
+        FullSocketAuthority::CurrentSeatOrEndedHost => {
+            let (_, player_token) = identity.full_seat()?;
+            (!full_socket_is_current_preflight(state, connections, identity, tx).await
+                && state.lock().await.ended_game_state(player_token).is_none())
+            .then_some(FULL_SOCKET_AUTHORITY_REJECTION)
+        }
         FullSocketAuthority::Reconnect => {
-            let (attached_game_code, attached_player, _) = identity.full_seat()?;
+            let (attached_game_code, attached_token) = identity.full_seat()?;
             let ClientMessage::Reconnect {
                 game_code,
                 player_token,
@@ -2937,15 +3137,10 @@ async fn full_socket_authority_rejection(
             else {
                 unreachable!("Reconnect authority only receives Reconnect messages");
             };
-            // Guard dropped inside the `and_then` closure, before the
-            // preflight below re-acquires the same game's lock. An absent game
-            // answers `None` here, as the base registry lookup did.
-            let requested_player = lock_session(state, game_code)
-                .await
-                .ok()
-                .and_then(|session| session.player_for_token(player_token));
+            // The preflight proves the attached token still holds a seat, so
+            // the same token asks for that same seat.
             (game_code != attached_game_code
-                || requested_player != Some(attached_player)
+                || player_token != attached_token
                 || !full_socket_is_current_preflight(state, connections, identity, tx).await)
                 .then_some(FULL_SOCKET_AUTHORITY_REJECTION)
         }
@@ -3042,6 +3237,9 @@ async fn depart_full_seat_while_session_locked(
         let mut registry = state.lock().await;
         let grace = registry.reconnect.grace_period;
         registry.record_disconnect(&game_code, player_id, disconnected_at);
+        if session.is_out_of_running_game(player_id) {
+            registry.reconnect.settle(&game_code, player_id);
+        }
         grace
     };
     if player_id == PlayerId(0) && session.is_pregame() {
@@ -3060,6 +3258,9 @@ fn notify_full_seat_disconnect(
     disconnected_at: Instant,
     peers: &[crate::socket_mailbox::Sender],
 ) {
+    if session.is_out_of_running_game(player_id) {
+        return;
+    }
     let Some((last, others)) = peers.split_last() else {
         return;
     };
@@ -3163,7 +3364,7 @@ async fn disconnect_full_seat_if_current(
     tx: &crate::socket_mailbox::Sender,
     disconnected_at: Instant,
 ) {
-    let Some((game_code, player_id, player_token)) = identity.full_seat() else {
+    let Some((game_code, _)) = identity.full_seat() else {
         return;
     };
 
@@ -3182,9 +3383,9 @@ async fn disconnect_full_seat_if_current(
         let Ok(mut session) = lock_session(state, game_code).await else {
             return;
         };
-        if session.player_for_token(player_token) != Some(player_id) {
+        let Some(player_id) = full_seat_in_session(&session, identity) else {
             return;
-        }
+        };
         depart_full_seat_while_session_locked(
             state,
             connections,
@@ -3474,10 +3675,6 @@ async fn attach_current_draft_match(
         .filter(|name| !name.is_empty())
         .cloned()
         .unwrap_or_else(|| format!("Player {opponent_seat}"));
-    let previous_full = identity
-        .full_seat()
-        .filter(|(code, player, _)| *code != game_code.as_str() || *player != game_player)
-        .map(|(code, player, _)| (code.to_string(), player));
 
     let player_index = usize::from(game_player.0);
     // Admit the target, retire any prior route without holding two game
@@ -3529,6 +3726,10 @@ async fn attach_current_draft_match(
             "Draft match player identity is inconsistent".to_string(),
         );
     }
+    let previous_full = identity
+        .full_seat()
+        .filter(|(code, token)| *code != game_code.as_str() || *token != player_token.as_str())
+        .map(|(code, token)| (code.to_string(), token.to_string()));
     let mut was_disconnected = !session.connected[player_index];
 
     if let Err(error) =
@@ -3536,7 +3737,7 @@ async fn attach_current_draft_match(
     {
         return refuse(draft_publication, error);
     }
-    if let Some((previous_game, previous_player)) = previous_full.as_ref() {
+    if let Some((previous_game, previous_token)) = previous_full.as_ref() {
         // Revoke the old target socket without exposing the replacement yet.
         // Its late close must not create a new grace record while this handoff
         // waits for the previous game; the fresh bootstrap still precedes install.
@@ -3550,17 +3751,20 @@ async fn attach_current_draft_match(
         #[cfg(test)]
         hooks.before_bootstrap_cutover().await;
         if let Ok(mut previous) = lock_session(state, previous_game).await {
-            depart_full_seat_while_session_locked(
-                state,
-                connections,
-                lobby,
-                lobby_subscribers,
-                &mut previous,
-                *previous_player,
-                tx,
-                std::time::Instant::now(),
-            )
-            .await;
+            // A token that holds no seat there any more has none to leave.
+            if let Some(previous_player) = previous.player_for_token(previous_token) {
+                depart_full_seat_while_session_locked(
+                    state,
+                    connections,
+                    lobby,
+                    lobby_subscribers,
+                    &mut previous,
+                    previous_player,
+                    tx,
+                    std::time::Instant::now(),
+                )
+                .await;
+            }
         }
         let Ok(current) = lock_session(state, &game_code).await else {
             warn!(
@@ -3787,6 +3991,59 @@ fn main() {
         .expect("phase-server runtime thread panicked");
 }
 
+/// Re-attach a restored hosted table's session to this process without
+/// resuming it or committing its own result: its event is gone, and the hosted
+/// sweep ends it with no result. Like a hosted table in play, it has no
+/// reconnect grace and no lobby entry.
+fn restore_hosted_table_for_retirement(
+    manager: &mut SessionManager,
+    runtime: &FullRuntime,
+    session: GameSession,
+) -> Result<(), String> {
+    let game_code = session.game_code.clone();
+    if game_code != runtime.key.game_code {
+        return Err(
+            "restored Full session game code does not match its persistence key".to_string(),
+        );
+    }
+    manager.restore_session(session)?;
+    // Restore-window access, right after `restore_session`: the `expect`
+    // asserts the manager's sole ownership of the handle.
+    let session = manager
+        .session_exclusive(&game_code)
+        .expect("restored session is private to this startup handoff");
+    session.connected.fill(false);
+    session.full_runtime = Some(runtime.clone());
+    Ok(())
+}
+
+/// End every hosted table startup restored with no result, through the hosted
+/// sweep, before the server serves. A table whose terminal cannot be written
+/// yet stays bound, and the reaper's sweep retries it on every tick.
+#[allow(clippy::too_many_arguments)]
+async fn retire_restored_hosted_tables(
+    state: &SharedState,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
+    lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
+    tournament_hosting: &SharedTournamentHosting,
+    game_db: &SharedGameDb,
+) {
+    sweep_hosted_tables(
+        state,
+        connections,
+        game_spectators,
+        lobby,
+        lobby_subscribers,
+        tournament_hosting,
+        game_db,
+        Instant::now(),
+        &SysEnv,
+    )
+    .await;
+}
+
 /// Starts a restored Full session's reconnect grace and, for an unstarted
 /// room, its lobby entry, whose host starts away until a hosting `Reconnect`.
 fn publish_restored_full_session(
@@ -3869,6 +4126,13 @@ fn publish_restored_full_session(
     }
 }
 
+/// Whether this process hosts tournament tables. A single-user store holds one
+/// active game, so a table there would replace the player's saved one, and a
+/// lobby-only broker runs no games.
+fn hosts_tournament_tables(cli: &Cli) -> bool {
+    !cli.single_user && !cli.lobby_only
+}
+
 async fn serve() {
     let cli = Cli::parse();
 
@@ -3900,9 +4164,7 @@ async fn serve() {
         ai_deck_manifest: Arc::new(AiDeckManifest::bundled().clone()),
         jev_relay,
         game_executor: game_executor::GameExecutor::new(game_cpu_permits),
-        // Fenced until the 2c seat-delivery slice (see the field's doc). Flip to
-        // `true` there, together with delivery + unclaimed-session reclamation.
-        hosted_match_spawning: false,
+        hosted_match_spawning: hosts_tournament_tables(&cli),
     };
     info!(
         max_connections = server_context.limits.max_connections,
@@ -4095,7 +4357,31 @@ async fn serve() {
             DRAFT_PICK_TIMER_SECONDS,
         )
         .await;
-        restore_full_sessions(&state, &lobby, &game_db, &db, &combos).await;
+        restore_full_sessions(
+            &state,
+            &lobby,
+            &game_db,
+            &db,
+            &combos,
+            &server_context,
+            &draft_sessions,
+            &tournament_hosting,
+            &connections,
+            &game_spectators,
+            &draft_spectators,
+            &lobby_subscribers,
+        )
+        .await;
+        retire_restored_hosted_tables(
+            &state,
+            &connections,
+            &game_spectators,
+            &lobby,
+            &lobby_subscribers,
+            &tournament_hosting,
+            &game_db,
+        )
+        .await;
         // Every restored pod's bindings settle from their lifetimes' durable
         // state, now that the Full games are restored; each pod's match step
         // follows.
@@ -4113,7 +4399,7 @@ async fn serve() {
     } else {
         // No pod is resident in lobby-only mode, so this is the sweep alone.
         stale_session_reaper
-            .cleanup_if_due(&draft_scheduler, None, &game_db)
+            .cleanup_if_due(&draft_scheduler, None, &game_db, &[])
             .await;
     }
 
@@ -4136,8 +4422,7 @@ async fn serve() {
         lobby_subscribers.clone(),
         game_db.clone(),
         tournament_hosting.clone(),
-        // Also fenced until 2c: the background re-host path spawns the same
-        // unjoinable games (see `ServerContext::hosted_match_spawning`).
+        // Behind the same switch as the accepted-action trigger.
         (mode == ServerMode::Full && server_context.hosted_match_spawning).then(|| {
             TournamentRehostConfig {
                 db: db.clone(),
@@ -4587,6 +4872,18 @@ mod stale_session_reaper_tests {
         game_db: SharedGameDb,
         stale_session_reaper: StaleSessionReaper,
     ) -> tokio::task::JoinHandle<()> {
+        spawn_production_worker_hosting(
+            game_db,
+            stale_session_reaper,
+            server_core::TournamentHostingManager::new(),
+        )
+    }
+
+    fn spawn_production_worker_hosting(
+        game_db: SharedGameDb,
+        stale_session_reaper: StaleSessionReaper,
+        hosting: server_core::TournamentHostingManager,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(run_background_reaper(
             stale_session_reaper,
             None,
@@ -4598,7 +4895,7 @@ mod stale_session_reaper_tests {
             Arc::new(Mutex::new(Broker::new())),
             Arc::new(Mutex::new(Vec::new())),
             game_db,
-            Arc::new(Mutex::new(server_core::TournamentHostingManager::new())),
+            Arc::new(Mutex::new(hosting)),
             None,
         ))
     }
@@ -4607,6 +4904,31 @@ mod stale_session_reaper_tests {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// An idle hosted table outlives the retention window; any other idle game
+    /// does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_cleanup_keeps_the_rows_of_live_hosted_tables() {
+        let file = NamedTempFile::new().unwrap();
+        let game_db = test_db(file.path(), persistence::SessionRetention::Multiplayer);
+        for code in ["hosted", "other"] {
+            seed_stale_cycle(file.path(), code);
+        }
+        let key = game_db
+            .load_active_full_key("game-hosted")
+            .unwrap()
+            .expect("seeded");
+        let mut hosting = server_core::TournamentHostingManager::new();
+        hosting.bind("T", 1, key, Vec::new());
+
+        let worker =
+            spawn_production_worker_hosting(game_db, StaleSessionReaper::default(), hosting);
+        let_reaper_run().await;
+        worker.abort();
+
+        assert_eq!(cycle_state(file.path(), "hosted").0 .0, 1);
+        assert_eq!(cycle_state(file.path(), "other").0 .0, 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -4691,9 +5013,10 @@ mod lifecycle_tests {
 
     use super::{
         bootstrap_required, build_state_update_message, delist_retired_full_sessions,
-        origin_is_allowed, remove_current_session_and_routes, select_card_data_source,
-        validate_public_url, CardDataSource, Cli, LobbySubscriber, RegisterGameRequest,
-        ServerMessage, SharedConnections, SharedLobby, SharedLobbySubscribers, SysEnv,
+        hosts_tournament_tables, origin_is_allowed, remove_current_session_and_routes,
+        select_card_data_source, validate_public_url, CardDataSource, Cli, LobbySubscriber,
+        RegisterGameRequest, ServerMessage, SharedConnections, SharedLobby, SharedLobbySubscribers,
+        SysEnv,
     };
 
     /// CR 118.3 + CR 117.1 — matrix row 21 (actor axis), at a REAL
@@ -4820,6 +5143,78 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn state_update_publishes_own_touch_only_to_the_touch_actor() {
+        use engine::game::game_object::GameObject;
+        use engine::types::game_state::{GameState, TouchReceipt, WaitingFor};
+        use engine::types::identifiers::{CardId, ObjectIncarnationRef};
+        use engine::types::phase::Phase;
+        use engine::types::player::PlayerId;
+        use engine::types::zones::Zone;
+
+        const P0: PlayerId = PlayerId(0);
+        const P1: PlayerId = PlayerId(1);
+
+        let mut raw_state = GameState::new_two_player(42);
+        raw_state.phase = Phase::PreCombatMain;
+        raw_state.waiting_for = WaitingFor::Priority { player: P0 };
+        raw_state.priority_player = P0;
+        let obj = engine::types::identifiers::ObjectId(raw_state.next_object_id);
+        raw_state.next_object_id += 1;
+        raw_state.objects.insert(
+            obj,
+            GameObject::new(
+                obj,
+                CardId(1),
+                P0,
+                "Vile Bile".to_string(),
+                Zone::Battlefield,
+            ),
+        );
+        raw_state.battlefield.push_back(obj);
+        let target = ObjectIncarnationRef::of(obj, raw_state.objects[&obj].incarnation);
+        raw_state.state_revision = 11;
+        raw_state.touch_receipt = Some(TouchReceipt {
+            actor: P0,
+            target,
+            from_revision: 10,
+            at_revision: 11,
+        });
+
+        let (legal_actions, spell_costs, by_object) =
+            engine::ai_support::legal_actions_full(&raw_state);
+        let result: server_core::session::ActionResult = (
+            raw_state,
+            Vec::new(),
+            legal_actions,
+            Vec::new(),
+            false,
+            spell_costs,
+            by_object,
+        );
+        let full_key = server_core::FullSessionKey {
+            game_code: "GAME01".to_string(),
+            generation: 1,
+        };
+        let source = crate::game_executor::StateUpdateSource::from_result(&result, 11)
+            .guarded("GAME01")
+            .expect("the snapshot guard admits this small board");
+        let own_touch_for = |player| match build_state_update_message(
+            &source,
+            &full_key,
+            player,
+            Vec::new(),
+            &[],
+        ) {
+            ServerMessage::StateUpdate { derived, .. } => derived.own_touch,
+            other => panic!("expected a StateUpdate, got {other:?}"),
+        };
+        let actor = own_touch_for(P0).expect("the touch actor receives the receipt");
+        assert_eq!(actor.target, target);
+        assert_eq!(actor.from_revision, 10);
+        assert!(own_touch_for(P1).is_none(), "other seats receive none");
+    }
+
+    #[test]
     fn bind_flag_defaults_to_lan_and_accepts_loopback() {
         let default = Cli::try_parse_from(["phase-server"]).expect("default CLI parses");
         assert_eq!(default.bind.to_string(), "0.0.0.0");
@@ -4922,6 +5317,20 @@ mod lifecycle_tests {
         assert_eq!(validate_public_url("mailto:someone@example.com"), None);
         assert!(Url::parse("file:///var/lib/phase-server").is_ok());
         assert_eq!(validate_public_url("file:///var/lib/phase-server"), None);
+    }
+
+    /// A desktop shell keeps its one saved game, so it never hosts tables.
+    #[test]
+    fn only_a_shared_full_server_hosts_tournament_tables() {
+        for (flag, hosts) in [
+            (None, true),
+            (Some("--single-user"), false),
+            (Some("--lobby-only"), false),
+        ] {
+            let arguments = std::iter::once("phase-server").chain(flag);
+            let cli = Cli::try_parse_from(arguments).expect("CLI parses");
+            assert_eq!(hosts_tournament_tables(&cli), hosts, "{flag:?}");
+        }
     }
 
     /// V13. The flag pair is a coupling clap enforces, not a runtime check:
@@ -5458,6 +5867,67 @@ mod restored_full_startup_tests {
             &ComboTable::default(),
         )
         .expect("persisted test session restores")
+    }
+
+    #[test]
+    fn startup_restore_fences_contest_settlement_even_when_automation_is_idle() {
+        use engine::types::contest::{ContestConfig, ContestKind, ContestState};
+        use engine::types::identifiers::ObjectId;
+
+        let mut source_manager = SessionManager::new();
+        let (game_code, token) = source_manager.create_game(PlayerDeckPayload::default(), None);
+        let mut source = source_manager.try_session(&game_code).unwrap();
+        source.state.waiting_for = WaitingFor::PhysicalContest {
+            contest: Box::new(ContestState::new(
+                1,
+                ContestKind::Staring,
+                PlayerId(0),
+                PlayerId(1),
+                ContestConfig::default(),
+            )),
+            source_id: ObjectId(1),
+        };
+        let snapshot = snapshot_for(game_code.clone(), 1, &source);
+        let (_file, db) = test_db();
+        db.save_full_session(&snapshot).expect("seed contest");
+        let session = restore(&snapshot);
+        assert!(session.contest_active());
+        let mut manager = SessionManager::new();
+        assert_eq!(
+            finish_restored_full_startup(&mut manager, &db, &runtime_of(&snapshot), session)
+                .expect("settlement commits"),
+            RestoredFullStartup::Active
+        );
+        assert_eq!(manager.game_for_token(&token), Some(game_code.as_str()));
+        let settled = manager.try_session(&game_code).unwrap();
+        let revision = snapshot.mutation_revision + 1;
+        assert_eq!(settled.state_revision, revision);
+        assert!(matches!(
+            settled.state.waiting_for,
+            WaitingFor::Priority { .. }
+        ));
+        let rows = db.load_active_full_sessions().expect("read settled row");
+        assert_eq!(rows[0].mutation_revision, revision);
+        let reloaded = restore(&rows[0]);
+        assert_eq!(reloaded.state_revision, revision);
+        assert!(matches!(
+            reloaded.state.waiting_for,
+            WaitingFor::Priority { .. }
+        ));
+
+        db.save_full_session(&snapshot_for(game_code.clone(), 2, &source))
+            .expect("seed replacement generation");
+        let mut stale = SessionManager::new();
+        let error = finish_restored_full_startup(
+            &mut stale,
+            &db,
+            &runtime_of(&snapshot),
+            restore(&snapshot),
+        )
+        .expect_err("stale settlement cannot publish");
+        assert!(error.contains("superseded"), "{error}");
+        assert!(!stale.contains_game(&game_code));
+        assert_eq!(stale.game_for_token(&token), None);
     }
 
     #[test]
@@ -6090,7 +6560,7 @@ async fn handle_socket(
     let mut identity = SocketIdentity {
         heartbeat_host: Some(heartbeat_host),
         game_code: None,
-        player_id: None,
+        attached_seat: None,
         player_token: None,
         lobby_subscribed: false,
         session_span: None,
@@ -6126,6 +6596,22 @@ async fn handle_socket(
     // before that queued greeting is encoded.
     let (hello_tx, hello_rx) = tokio::sync::oneshot::channel();
     let (application, mut incoming) = mpsc::channel(socket_ingress::MAX_COMMANDS);
+    let drain_ingress = socket.ingress_sender();
+    tx.set_ingress_drain(move || {
+        let ingress = drain_ingress.clone();
+        async move {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let received = socket_io::Received {
+                message: socket_io::IngressFrame::Drain(done_tx),
+                received_at: Instant::now(),
+                admission: crate::socket_ingress::Admission::synthetic(),
+                heartbeat: socket_io::HeartbeatInspection::Complete,
+            };
+            if ingress.send(received).await.is_ok() {
+                let _ = done_rx.await;
+            }
+        }
+    });
     transport.set_decoder(tokio::spawn(socket_decode::run(
         frames,
         socket.clone(),
@@ -6159,6 +6645,11 @@ async fn handle_socket(
                     None => break,
                 },
             };
+            if let Some(drain) = client_msg.drain {
+                let _ = drain.send(());
+                drop(admission);
+                continue;
+            }
             socket.set_command_id(client_msg.command_id());
             let resync = client_msg.resync;
             let client_msg = client_msg.message;
@@ -6212,7 +6703,7 @@ async fn handle_socket(
     // Socket closed -- handle disconnect
     info!(
         game = ?identity.game_code,
-        player = ?identity.player_id,
+        player = ?identity.attached_seat,
         cause = disconnect.map_or(socket_disconnect::Cause::ApplicationEnd, |event| event.cause).label(),
         peer_close_code = ?disconnect.and_then(|event| event.peer_close_code),
         read_error_kind = ?disconnect.and_then(|event| event.read_error_kind),
@@ -7007,14 +7498,38 @@ async fn answer_hosted_seat_claim(
     let _ = tx.send(reply);
 }
 
-/// The seat's credential, provided its game would still admit it. The
-/// session handle is captured before its lock is awaited, so the game may have
-/// been retired meanwhile. Both checks run under the held session guard: the
+/// Whether the held `session` is still the live game `key` names. A session
+/// handle is captured before its lock is awaited, so the game may have been
+/// retired meanwhile. Both checks run under the held session guard: the
 /// registry still maps the code to this very session (the order `AbandonGame`
-/// uses: session, then registry), and the database's active Full key is still
-/// the seat's lifetime, which is the identity `Reconnect` admits. A terminal
-/// commit retires that key before the session leaves the registry, so the
-/// second check closes the window the first leaves open.
+/// uses: session, then registry), and `key` is still the database's active Full
+/// key. A terminal commit retires that key before the session leaves the
+/// registry, so the second check closes the window the first leaves open.
+async fn session_holds_active_key(
+    state: &SharedState,
+    game_db: &SharedGameDb,
+    session: &OwnedMutexGuard<GameSession>,
+    key: &server_core::FullSessionKey,
+) -> bool {
+    let game_code = key.game_code.as_str();
+    if !session_is_current(
+        &*state.lock().await,
+        game_code,
+        OwnedMutexGuard::mutex(session),
+    ) {
+        return false;
+    }
+    match game_db.load_active_full_key(game_code) {
+        Ok(active) => active.as_ref() == Some(key),
+        Err(error) => {
+            warn!(game = %game_code, %error, "could not read the active Full key");
+            false
+        }
+    }
+}
+
+/// The seat's credential, provided its game would still admit it
+/// ([`session_holds_active_key`], which is what `Reconnect` checks too).
 async fn current_hosted_seat_credential(
     state: &SharedState,
     game_db: &SharedGameDb,
@@ -7023,20 +7538,8 @@ async fn current_hosted_seat_credential(
     let game_code = seat.full_key.game_code.as_str();
     let handle = state.lock().await.session(game_code)?;
     let session = handle.lock_owned().await;
-    if !session_is_current(
-        &*state.lock().await,
-        game_code,
-        OwnedMutexGuard::mutex(&session),
-    ) {
+    if !session_holds_active_key(state, game_db, &session, &seat.full_key).await {
         return None;
-    }
-    match game_db.load_active_full_key(game_code) {
-        Ok(Some(active)) if active == seat.full_key => {}
-        Ok(_) => return None,
-        Err(error) => {
-            warn!(game = %game_code, %error, "hosted seat claim could not read the active Full key");
-            return None;
-        }
     }
     seat.credential(&session)
 }
@@ -7806,6 +8309,26 @@ fn terminal_artifact(
     reason: String,
     ranked_result: Option<Vec<RankedPlayerResult>>,
 ) -> Result<persistence::FullTerminalArtifact, String> {
+    terminal_artifact_at(
+        session,
+        &session.state,
+        session.state_revision,
+        winner,
+        reason,
+        ranked_result,
+    )
+}
+
+/// [`terminal_artifact`] for `session`'s seats with the match as `state` at
+/// session revision `revision`, which the session has not taken yet.
+fn terminal_artifact_at(
+    session: &GameSession,
+    state: &GameState,
+    revision: u64,
+    winner: Option<PlayerId>,
+    reason: String,
+    ranked_result: Option<Vec<RankedPlayerResult>>,
+) -> Result<persistence::FullTerminalArtifact, String> {
     let runtime = session
         .full_runtime
         .as_ref()
@@ -7819,12 +8342,12 @@ fn terminal_artifact(
         recipients.push(persistence::TerminalRecipient {
             player_id,
             pre_terminal_player_token: token.clone(),
-            final_view_json: recipient_terminal_final_view_json(&session.state, player_id)?,
+            final_view_json: recipient_terminal_final_view_json(state, player_id)?,
         });
     }
     Ok(persistence::FullTerminalArtifact {
         key: runtime.key.clone(),
-        terminal_revision: session.state_revision,
+        terminal_revision: revision,
         display: server_core::TerminalMatchDisplay {
             winner,
             reason,
@@ -7842,7 +8365,6 @@ enum TerminalPreparationFailure {
     AfterTerminalCommit(String),
 }
 
-#[cfg(test)]
 impl TerminalPreparationFailure {
     fn message(self) -> String {
         match self {
@@ -7975,6 +8497,114 @@ struct DisconnectTerminals {
     ended_elsewhere: HashMap<String, EndedElsewhere>,
 }
 
+/// Whether the table may be told `player` is back. A client holds one waiting
+/// notice whichever seat it was raised for, so an out seat's return must not
+/// clear the one a seat still in the game is owed.
+fn may_announce_return(session: &GameSession, player: PlayerId) -> bool {
+    !session.is_out_of_running_game(player)
+        || session.human_seats().into_iter().all(|seat| {
+            session.connected[usize::from(seat.0)] || session.is_out_of_running_game(seat)
+        })
+}
+
+/// Stops waiting for every absent seat that is out of its running game, and
+/// tells the table it is waiting again for one a takeback has put back in.
+///
+/// An out seat keeps its record, its grace started over on every tick, and
+/// marked settled once the table has no wait left to raise for it. A contended
+/// game is left for the next tick.
+async fn stand_down_out_seats(state: &SharedState, connections: &SharedConnections) {
+    let mut mgr = state.lock().await;
+    let absent = mgr.reconnect.absent_seats();
+    for (game_code, seat) in absent {
+        let Some(handle) = mgr.session(&game_code) else {
+            continue;
+        };
+        let Ok(mut session) = handle.try_lock() else {
+            continue;
+        };
+        if !session.is_out_of_running_game(seat) {
+            if session.is_revived_absent_seat(seat) {
+                announce_revived_seats(&mut mgr, connections, &game_code, &mut session).await;
+            }
+            continue;
+        }
+        mgr.reconnect
+            .restart_grace(&game_code, seat, Instant::now());
+        if mgr.reconnect.settlement(&game_code, seat)
+            == Some(server_core::reconnect::LapseSettlement::Settled)
+        {
+            continue;
+        }
+        mgr.reconnect.settle(&game_code, seat);
+        if !may_announce_return(&session, seat) {
+            continue;
+        }
+        let message = ServerMessage::OpponentReconnected {
+            full_key: session.full_runtime.as_ref().map(|r| r.key.clone()),
+            player: Some(seat),
+        };
+        if let Some(players) = connections.lock().await.get(&game_code) {
+            for sender in players.values() {
+                let _ = sender.send(message.clone());
+            }
+        }
+    }
+}
+
+/// Tells the table, after a takeback, whom it is waiting for and until when.
+///
+/// Every absent seat still in is named with its record's own deadline, the
+/// soonest last: a client that holds one notice is left with the deadline the
+/// game would end on.
+async fn announce_revived_seats(
+    mgr: &mut SessionManager,
+    connections: &SharedConnections,
+    game_code: &str,
+    session: &mut GameSession,
+) {
+    for seat in session.take_revived_seats() {
+        mgr.reconnect.reopen(game_code, seat);
+    }
+    let mut absent: Vec<_> = session
+        .human_seats()
+        .into_iter()
+        .filter(|seat| !session.connected[usize::from(seat.0)])
+        .filter_map(|seat| Some((mgr.reconnect.absence(game_code, seat)?, seat)))
+        .collect();
+    absent.sort_by_key(|(absence, _)| std::cmp::Reverse(absence.lapses_at));
+    let peers = connections
+        .lock()
+        .await
+        .get(game_code)
+        .map(|players| players.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for (absence, seat) in absent {
+        let grace = absence.lapses_at - absence.left_at;
+        notify_full_seat_disconnect(session, seat, grace, absence.left_at, &peers);
+    }
+}
+
+/// Whether a lapse in `session` may end it at `as_of`: some seat that is not
+/// out of the running game ([`GameSession::is_out_of_running_game`]) has a
+/// lapsed record. A seat a takeback revived waits until the table has been
+/// told of it. Read afresh under the session and registry guards, since a
+/// seat may have returned or been knocked out since the sweep observed it.
+fn a_seat_still_in_has_lapsed(
+    reconnect: &server_core::reconnect::ReconnectManager,
+    session: &GameSession,
+    as_of: Instant,
+) -> bool {
+    (0..session.player_count).map(PlayerId).any(|seat| {
+        !session.is_out_of_running_game(seat)
+            && !session.is_revived_absent_seat(seat)
+            && matches!(
+                reconnect.reconnect_verdict(&session.game_code, seat, as_of),
+                server_core::reconnect::ReconnectResult::Expired
+            )
+    })
+}
+
 /// Commits the disconnect terminal of every expired started game it can lock
 /// without waiting, for `reap_expired_disconnects` to deliver. A game a
 /// draft pairing is bound to has its terminal name the winner its lapse
@@ -8009,8 +8639,11 @@ async fn prepare_disconnect_terminals(
                 // to leave alone for ten seconds — which the
                 // non-destructive `check_expired` is what makes
                 // true, by reporting it again on the next tick.
-                let session = mgr.try_session(game_code)?;
+                let session = expected.try_lock().ok()?;
                 if !session.game_started {
+                    return None;
+                }
+                if !a_seat_still_in_has_lapsed(&mgr.reconnect, &session, as_of) {
                     return None;
                 }
                 let winner = grace_terminal_winner(&mgr, &session, rules.get(game_code), as_of)?;
@@ -8398,6 +9031,31 @@ async fn hand_tournament(
     }
 }
 
+/// Report a hosted game's result to the tournament bound to `key`, and release
+/// its table (lobby → hosting). A lifetime no tournament binds, or one already
+/// closed, finds no binding: a no-op. A hosted table's own end is closed by its
+/// commit ([`commit_full_terminal`]); this is the closure for a lifetime whose
+/// terminal a route found committed by an earlier attempt.
+async fn report_tournament_game_over(
+    tournament_hosting: &SharedTournamentHosting,
+    lobby: &SharedLobby,
+    key: &server_core::FullSessionKey,
+    match_score: engine::types::match_config::MatchScore,
+    winner: Option<PlayerId>,
+) {
+    let mut broker = lobby.lock().await;
+    let mut hosting = tournament_hosting.lock().await;
+    apply_table_closure(
+        &mut broker,
+        &mut hosting,
+        key,
+        TableClosure::Report {
+            score: match_score,
+            winner,
+        },
+    );
+}
+
 /// Whether the exact Full lifetime `key` is bound to a server-hosted
 /// tournament. A bound lifetime the store no longer holds active has its
 /// queued saves cancelled here, before the read that decides it, so a save
@@ -8465,18 +9123,46 @@ async fn present_retained_terminal(
     })
 }
 
+/// Keeps an ended local game's final state for its host's export, while
+/// `session` is still the resident one. Normal game completion and contest
+/// settlement call this before their own removal of the session. An abandon
+/// that removes the finished session first keeps no state.
+async fn retain_ended_game(state: &SharedState, session: &OwnedMutexGuard<GameSession>) {
+    let Some(ended) = EndedGame::of(session) else {
+        return;
+    };
+    let mut registry = state.lock().await;
+    if session_is_current(
+        &registry,
+        &session.game_code,
+        OwnedMutexGuard::mutex(session),
+    ) {
+        registry.retain_ended_game(ended);
+    }
+}
+
 /// The retirement a route runs once its game's Full lifetime `key` has
 /// ended, with no game-session guard held: the pairing bound to `key`
 /// settles through the one settlement while `expected` is still the
 /// resident session, a result is reported before the session leaves the
 /// registry, and a rehost is queued only once this route has removed that
-/// exact session.
+/// exact session. The session leaves with its routes: a game that reused
+/// the code meanwhile keeps both.
+///
+/// A hosted table is the exception: its closure, a rehost included, was
+/// applied by its commit ([`commit_full_terminal`]) while the route held the
+/// session's guard, so the handoff here finds no binding. A rehost queued
+/// that way has a fresh key, and the old session is refused to a returning
+/// seat once retired; it only counts against the game ceiling until this
+/// removal.
 #[allow(clippy::too_many_arguments)]
 async fn retire_ended_full_game(
     state: &SharedState,
     draft: &DraftSettlement,
     tournament_hosting: &SharedTournamentHosting,
     lobby: &SharedLobby,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
     game_code: &str,
     expected: &Arc<Mutex<GameSession>>,
     key: &server_core::FullSessionKey,
@@ -8485,13 +9171,29 @@ async fn retire_ended_full_game(
     if session_is_current(&*state.lock().await, game_code, expected) {
         report_draft_game_over(&draft.scheduler, &draft.matches, key).await;
     }
+    retain_ended_game(state, &Arc::clone(expected).lock_owned().await).await;
     match handoff {
         TournamentHandoff::Report { .. } => {
             hand_tournament(tournament_hosting, lobby, key, handoff).await;
-            remove_current_session(&mut *state.lock().await, game_code, expected);
+            remove_current_session_and_routes(
+                state,
+                connections,
+                game_spectators,
+                game_code,
+                expected,
+            )
+            .await;
         }
         TournamentHandoff::Rehost => {
-            let removed = remove_current_session(&mut *state.lock().await, game_code, expected);
+            let removed = remove_current_session_and_routes(
+                state,
+                connections,
+                game_spectators,
+                game_code,
+                expected,
+            )
+            .await
+            .is_some();
             if removed {
                 hand_tournament(tournament_hosting, lobby, key, handoff).await;
             }
@@ -8522,6 +9224,8 @@ async fn retire_after_failed_terminal(
     draft: &DraftSettlement,
     tournament_hosting: &SharedTournamentHosting,
     lobby: &SharedLobby,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
     game_db: &SharedGameDb,
     game_code: &str,
     key: &server_core::FullSessionKey,
@@ -8581,10 +9285,56 @@ async fn retire_after_failed_terminal(
         draft,
         tournament_hosting,
         lobby,
+        connections,
+        game_spectators,
         game_code,
         &expected,
         key,
         handoff,
+    )
+    .await;
+    (message, None)
+}
+
+/// What a route does with a hosted table's game when its terminal commit
+/// failed, holding the game's guard `session`. The hosted-result handoff
+/// ([`commit_full_terminal`]) has already decided: a `retired` lifetime's
+/// table is closed, so the game retires as on success, handing over `own`,
+/// which finds no binding left; any other game goes on. Returns the message
+/// the route answers with, and the guard of a game that goes on.
+#[allow(clippy::too_many_arguments)]
+async fn retire_after_failed_hosted_terminal(
+    failure: TerminalPreparationFailure,
+    retired: bool,
+    session: OwnedMutexGuard<GameSession>,
+    state: &SharedState,
+    draft: &DraftSettlement,
+    tournament_hosting: &SharedTournamentHosting,
+    lobby: &SharedLobby,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
+    game_code: &str,
+    key: &server_core::FullSessionKey,
+    own: TournamentHandoff,
+) -> (String, Option<OwnedMutexGuard<GameSession>>) {
+    let message = failure.message();
+    error!(game = %game_code, %message, retired, "hosted terminal preparation failed");
+    if !retired {
+        return (message, Some(session));
+    }
+    let expected = Arc::clone(OwnedMutexGuard::mutex(&session));
+    drop(session);
+    retire_ended_full_game(
+        state,
+        draft,
+        tournament_hosting,
+        lobby,
+        connections,
+        game_spectators,
+        game_code,
+        &expected,
+        key,
+        own,
     )
     .await;
     (message, None)
@@ -9054,12 +9804,14 @@ async fn finish_lobby_expiry_sweep(
     spectators: &SharedGameSpectators,
     game_state: &SharedState,
     tournament_hosting: &SharedTournamentHosting,
+    game_db: &SharedGameDb,
     sweep: &LobbyExpirySweep,
     routes: ExpiredLobbyRoutes,
+    env: &(impl BrokerEnv + Sync),
 ) {
     let (removed, expired_tournaments) = {
         let mut broker = lobby.lock().await;
-        let reaped = consume_lobby_expiry_sweep(&mut broker, sweep, &SysEnv);
+        let reaped = consume_lobby_expiry_sweep(&mut broker, sweep, env);
         if !reaped.lobby_removed.is_empty()
             || !reaped.tournament.is_empty()
             || sweep.sweep.deferred > 0
@@ -9090,42 +9842,50 @@ async fn finish_lobby_expiry_sweep(
         }
         (removed, expired_tournaments)
     };
-    // Release the hosted games of any tournament this sweep deleted or
-    // abandoned. The lobby guard is already dropped; take hosting then the
-    // registry (the global lobby → hosting → registry order, with lobby no
-    // longer held). The core's durable `hosted` provenance is untouched — only
-    // the server-layer bindings and the orphaned sessions are reaped.
+    // Retire the hosted games of any tournament this sweep deleted or
+    // abandoned. The lobby guard is already dropped. Each table keeps its
+    // binding until its own retirement passes through the hosted-result
+    // handoff, so a finish already in flight either records its result first
+    // or meets the ended event there. Only then are the event's bindings
+    // forgotten, except a table whose retirement did not land: it stays bound,
+    // and the hosted sweep retries it through the same handoff on its next
+    // tick. The core's durable `hosted` provenance is untouched.
     if !expired_tournaments.is_empty() {
-        let mut hosting = tournament_hosting.lock().await;
-        let orphaned: Vec<_> = expired_tournaments
-            .iter()
-            .flat_map(|code| hosting.forget_tournament(code))
+        let orphaned: Vec<_> = tournament_hosting
+            .lock()
+            .await
+            .tables()
+            .into_iter()
+            .filter(|table| expired_tournaments.contains(&table.code))
             .collect();
+        let mut unretired = Vec::new();
+        for table in &orphaned {
+            let key = &table.key;
+            let retired = retire_orphaned_hosted_game(
+                game_state,
+                connections,
+                spectators,
+                lobby,
+                subscribers,
+                tournament_hosting,
+                game_db,
+                key,
+            )
+            .await;
+            if !retired {
+                unretired.push(key.clone());
+            }
+        }
+        let mut hosting = tournament_hosting.lock().await;
+        for code in &expired_tournaments {
+            hosting.forget_tournament(code, &unretired);
+        }
         drop(hosting);
         if !orphaned.is_empty() {
-            for key in &orphaned {
-                let Ok(session) = lock_session(game_state, &key.game_code).await else {
-                    continue;
-                };
-                if session
-                    .full_runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.key == *key)
-                {
-                    remove_current_session_and_routes(
-                        game_state,
-                        connections,
-                        spectators,
-                        &key.game_code,
-                        OwnedMutexGuard::mutex(&session),
-                    )
-                    .await;
-                }
-            }
             info!(
                 tournaments = expired_tournaments.len(),
                 games = orphaned.len(),
-                "released hosted games for expired tournament(s)"
+                "retired hosted games for expired tournament(s)"
             );
         }
     }
@@ -9140,6 +9900,88 @@ async fn finish_lobby_expiry_sweep(
     if !removed.is_empty() {
         routes.prune(&removed, connections, spectators).await;
     }
+}
+
+/// Retire hosted game `key` of a tournament that has expired. Its exact Full
+/// generation is terminalized before the session leaves memory, so neither a
+/// returning entrant nor a restart can bring the table back. The commit is the
+/// hosted-result handoff: an event that ended with the pairing unplayed ends
+/// the match with no result, and a finish that reached the handoff first has
+/// already retired the table.
+///
+/// Returns `false` only when the commit did not land and the database still
+/// holds `key` active. The game then stays in memory as the database has it,
+/// and the caller keeps its table bound so the hosted sweep retries the
+/// retirement. A game that is gone, or no longer `key`, needs nothing more.
+#[allow(clippy::too_many_arguments)]
+async fn retire_orphaned_hosted_game(
+    game_state: &SharedState,
+    connections: &SharedConnections,
+    spectators: &SharedGameSpectators,
+    lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
+    tournament_hosting: &SharedTournamentHosting,
+    game_db: &SharedGameDb,
+    key: &server_core::FullSessionKey,
+) -> bool {
+    let Ok(mut session) = lock_session(game_state, &key.game_code).await else {
+        return true;
+    };
+    if !session
+        .full_runtime
+        .as_ref()
+        .is_some_and(|runtime| runtime.key == *key)
+    {
+        return true;
+    }
+    let mut artifact = match terminal_artifact(
+        &session,
+        None,
+        SettledBy::EventEnded.reason().to_string(),
+        None,
+    ) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            error!(game = %key.game_code, %error, "expired hosted game terminal artifact failed");
+            return false;
+        }
+    };
+    let committed = commit_full_terminal(
+        game_db,
+        lobby,
+        lobby_subscribers,
+        tournament_hosting,
+        &mut session,
+        &mut artifact,
+        TableClosure::Forget,
+    )
+    .await;
+    let Ok(deliveries) = recover_committed_terminal(
+        game_db,
+        key,
+        &session,
+        committed.deliveries,
+        committed.retired,
+    )
+        .inspect_err(|error| {
+            error!(game = %key.game_code, %error, "expired hosted game terminal preparation failed")
+        })
+    else {
+        return false;
+    };
+    let routes = remove_current_session_and_routes(
+        game_state,
+        connections,
+        spectators,
+        &key.game_code,
+        OwnedMutexGuard::mutex(&session),
+    )
+    .await;
+    drop(session);
+    if let Some(routes) = routes {
+        send_terminal_deliveries(&routes, deliveries);
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
@@ -9285,54 +10127,725 @@ fn tournament_pod_outcome(
     }
 }
 
-/// The tournament analog of [`report_draft_game_over`]: if `game_code` is a
-/// server-hosted tournament match, hand the game's server-verified terminal back
-/// to the tournament core via `report_result_system`, then drop the hosting
-/// binding. A no-op for a draft/casual game (the reverse lookup misses).
-///
-/// Take lobby → hosting, like the spawn path, so finding the exact live game,
-/// recording the result, and releasing its binding stay together.
-async fn report_tournament_game_over(
-    tournament_hosting: &SharedTournamentHosting,
-    lobby: &SharedLobby,
-    key: &server_core::FullSessionKey,
-    match_score: engine::types::match_config::MatchScore,
-    winner: Option<PlayerId>,
-) {
-    let mut broker = lobby.lock().await;
-    let mut hosting = tournament_hosting.lock().await;
-    let Some((code, pairing_id)) = hosting.tournament_for_session(key) else {
-        return;
-    };
-    let players = broker
-        .tournaments()
-        .get(&code)
-        .and_then(|meta| meta.pairings.iter().find(|p| p.id == pairing_id))
-        .map(|p| p.players.clone());
-    match players {
-        Some(players) if players.len() == 2 => {
-            let outcome = tournament_pod_outcome(&players, match_score, winner);
-            if let Err(error) = broker
-                .tournaments_mut()
-                .report_result_system(&code, pairing_id, outcome, &SysEnv)
-            {
-                warn!(
-                    tournament = %code,
-                    pairing = pairing_id,
-                    %error,
-                    "hosted game-over report rejected by tournament core"
-                );
-            }
-        }
-        _ => {
-            warn!(
-                tournament = %code,
-                pairing = pairing_id,
-                "hosted pairing missing at game-over handoff; dropping binding"
-            );
+/// Whether a hosted table's pairing still needs its game.
+enum PairingStanding {
+    Playing,
+    /// The tournament settled the pairing without this game.
+    Settled {
+        winner: Option<PlayerId>,
+        by: SettledBy,
+    },
+}
+
+/// What settled a hosted pairing without its game.
+#[derive(Debug, Clone, Copy)]
+enum SettledBy {
+    /// The event, still running, resolved the pairing: a drop's forfeit.
+    Event,
+    /// The event itself ended (expired, or was removed) with the pairing
+    /// unplayed.
+    EventEnded,
+}
+
+impl SettledBy {
+    /// The reason a settled table's terminal gives.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Event => SETTLED_BY_TOURNAMENT,
+            Self::EventEnded => "Tournament ended",
         }
     }
-    hosting.forget(key);
+}
+
+/// What the tournament is told once a hosted table's game is over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableClosure {
+    /// The match has a result.
+    Report {
+        score: engine::types::match_config::MatchScore,
+        winner: Option<PlayerId>,
+    },
+    /// No result: host the pairing again.
+    Rehost,
+    /// No result, and nobody came: free the slot until an entrant turns up.
+    Reclaim,
+    /// The tournament already has its result.
+    Forget,
+}
+
+impl TableClosure {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Report { .. } => "reported",
+            Self::Rehost => "rehost",
+            Self::Reclaim => "unclaimed",
+            Self::Forget => "settled",
+        }
+    }
+
+    /// The closure of a table whose own terminal was refused because the
+    /// store holds another attempt's terminal, naming `winner`. A pairing the
+    /// tournament settled is still only forgotten; otherwise the tournament
+    /// takes that terminal's result (`match_score` is the resident game's,
+    /// read under its guard), or, for one that names no winner, the table is
+    /// released as this closure would release a table with no result.
+    fn of_found_terminal(
+        self,
+        winner: Option<PlayerId>,
+        match_score: engine::types::match_config::MatchScore,
+    ) -> Self {
+        match (
+            self,
+            TournamentHandoff::of_found_terminal(winner, match_score),
+        ) {
+            (Self::Forget, _) => Self::Forget,
+            (
+                _,
+                TournamentHandoff::Report {
+                    match_score,
+                    winner,
+                },
+            ) => Self::Report {
+                score: match_score,
+                winner,
+            },
+            (planned, TournamentHandoff::Rehost) => planned.with_no_terminal(),
+        }
+    }
+
+    /// The closure of a table whose lifetime ended with no terminal: no
+    /// result is recorded. A settled pairing is forgotten and an unclaimed
+    /// table reclaimed, as planned; any other is re-hosted.
+    fn with_no_terminal(self) -> Self {
+        match self {
+            Self::Forget => Self::Forget,
+            Self::Reclaim => Self::Reclaim,
+            Self::Report { .. } | Self::Rehost => Self::Rehost,
+        }
+    }
+}
+
+/// The second presentation of a hosted table's refused terminal
+/// `committing`, made only once a read shows the store no longer holds its
+/// lifetime `key` active (`None` while it does, or when the read fails).
+/// The lifetime's queued saves are cancelled once that read shows it
+/// inactive, before the presentation and its terminal read, so none
+/// re-creates its row after them.
+async fn present_refused_hosted_terminal(
+    game_db: &SharedGameDb,
+    key: &server_core::FullSessionKey,
+    committing: persistence::FullTerminalArtifact,
+) -> Option<SecondPresentation> {
+    match full_lifetime_is_active(game_db, key).await {
+        Ok(false) => {
+            game_db.full_saves.cancel(key);
+            Some(present_retained_terminal(game_db, committing).await)
+        }
+        Ok(true) => None,
+        Err(error) => {
+            warn!(game = %key.game_code, %error, "terminal lifetime read failed");
+            None
+        }
+    }
+}
+
+/// The reason a hosted table's terminal gives when the tournament settled its
+/// pairing first.
+const SETTLED_BY_TOURNAMENT: &str = "Match settled by the tournament";
+
+/// Close every hosted tournament table that can no longer produce a result by
+/// being played: one entrant's grace ran out while the other was there (they
+/// forfeit the match), both are gone (no result, re-host), nobody ever attached (no result, reclaim), or
+/// the tournament settled the pairing some other way. The decision itself is
+/// [`server_core::TableDisposition`] and the tournament core's
+/// `is_live_hosted`; this applies it.
+#[allow(clippy::too_many_arguments)]
+async fn sweep_hosted_tables(
+    state: &SharedState,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
+    lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
+    tournament_hosting: &SharedTournamentHosting,
+    game_db: &SharedGameDb,
+    now: Instant,
+    clock: &(impl BrokerEnv + Sync),
+) {
+    let tables: Vec<_> = {
+        let broker = lobby.lock().await;
+        let hosting = tournament_hosting.lock().await;
+        hosting
+            .tables()
+            .into_iter()
+            .map(|table| {
+                let standing =
+                    pairing_standing(&broker, &hosting, &table.code, table.pairing_id, &table.key);
+                (table, standing)
+            })
+            .collect()
+    };
+    for (table, seen) in tables {
+        close_hosted_table(
+            state,
+            connections,
+            game_spectators,
+            lobby,
+            lobby_subscribers,
+            tournament_hosting,
+            game_db,
+            &table,
+            seen,
+            now,
+            clock,
+        )
+        .await;
+    }
+}
+
+/// Whether the hosted game `key` of pairing `pairing_id` in tournament `code`
+/// is still needed.
+fn pairing_standing(
+    broker: &Broker,
+    hosting: &server_core::TournamentHostingManager,
+    code: &str,
+    pairing_id: lobby_broker::tournament::PairingId,
+    key: &server_core::FullSessionKey,
+) -> PairingStanding {
+    let meta = broker.tournaments().get(code);
+    let pairing = meta.and_then(|meta| meta.pairing(pairing_id));
+    match meta.zip(pairing) {
+        Some((meta, pairing)) if meta.is_live_hosted(pairing) => PairingStanding::Playing,
+        _ => PairingStanding::Settled {
+            winner: pairing
+                .and_then(|pairing| pairing.winner())
+                .and_then(|winner| hosting.player_in_session(key, winner)),
+            by: match meta.map(|meta| meta.status) {
+                Some(lobby_broker::tournament::TournamentStatus::InProgress) => SettledBy::Event,
+                _ => SettledBy::EventEnded,
+            },
+        },
+    }
+}
+
+/// Judge one hosted table and, unless it is kept, commit its terminal and
+/// remove it with its routes. The table is left for a later tick when it is
+/// still in play, a transition holds its session, or its terminal could not be
+/// committed. The session guard is held from the judgement to the removal, so
+/// a returning entrant is either seen by the judgement or refused after it.
+///
+/// `seen` is the pairing's standing when the sweep began: enough to keep a table
+/// in play without making its players wait for the lobby. A table about to close
+/// reads it again, so a pairing a drop has settled is not forfeited; the commit
+/// itself is [`commit_full_terminal`]'s hosted-result handoff, which keeps the
+/// terminal and the bracket on one winner whichever of the two comes first.
+#[allow(clippy::too_many_arguments)]
+async fn close_hosted_table(
+    state: &SharedState,
+    connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
+    lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
+    tournament_hosting: &SharedTournamentHosting,
+    game_db: &SharedGameDb,
+    table: &server_core::HostedTable,
+    seen: PairingStanding,
+    now: Instant,
+    clock: &(impl BrokerEnv + Sync),
+) {
+    use engine::types::match_config::MatchForfeitCause;
+    use server_core::TableDisposition;
+
+    let current_standing = || async {
+        let broker = lobby.lock().await;
+        let hosting = tournament_hosting.lock().await;
+        pairing_standing(&broker, &hosting, &table.code, table.pairing_id, &table.key)
+    };
+    let game_code = table.key.game_code.as_str();
+    let Some(handle) = state.lock().await.session(game_code) else {
+        // Every path that finishes a game settles it before removing it, so a
+        // bound table with no session lost its game without a result. There is
+        // no terminal to keep in step: the standing and the closure share one
+        // critical section.
+        let mut broker = lobby.lock().await;
+        let mut hosting = tournament_hosting.lock().await;
+        let closure =
+            match pairing_standing(&broker, &hosting, &table.code, table.pairing_id, &table.key) {
+                PairingStanding::Playing => TableClosure::Rehost,
+                PairingStanding::Settled { .. } => TableClosure::Forget,
+            };
+        if apply_table_closure(&mut broker, &mut hosting, &table.key, closure) {
+            broadcast_hosted_tournament(&broker, &hosting, lobby_subscribers, &table.code).await;
+        }
+        return;
+    };
+    let Ok(mut session) = handle.try_lock_owned() else {
+        return;
+    };
+    let disposition = {
+        let registry = state.lock().await;
+        let owns_table = session
+            .full_runtime
+            .as_ref()
+            .is_some_and(|runtime| runtime.key == table.key);
+        if !owns_table
+            || !session_is_current(&registry, game_code, OwnedMutexGuard::mutex(&session))
+        {
+            return;
+        }
+        (
+            TableDisposition::judge(&session, &registry.reconnect, table, now),
+            server_core::TableAttendance::read(&session, &registry.reconnect),
+        )
+    };
+    let (disposition, attendance) = disposition;
+    // The first time the sweep sees an entrant at the table, which frees its
+    // event's reopen allowance, is play in the event: it restarts the event's
+    // inactivity clock, as opening a later table does not. Session → lobby →
+    // hosting, with the registry released; the lobby is taken only for a
+    // table still waiting for its first entrant.
+    if attendance == server_core::TableAttendance::Attended
+        && tournament_hosting.lock().await.awaits_entrants(&table.key)
+    {
+        let mut broker = lobby.lock().await;
+        if tournament_hosting
+            .lock()
+            .await
+            .note_attendance(&table.key, attendance)
+        {
+            broker
+                .tournaments_mut()
+                .note_hosted_play(&table.code, table.pairing_id, clock);
+        }
+    }
+    if matches!(
+        (&seen, disposition),
+        (PairingStanding::Playing, TableDisposition::Keep)
+    ) {
+        return;
+    }
+    let (winner, reason, closure) = match (current_standing().await, disposition) {
+        (PairingStanding::Settled { winner, by }, _) => (winner, by.reason(), TableClosure::Forget),
+        (PairingStanding::Playing, TableDisposition::Keep) => return,
+        (PairingStanding::Playing, TableDisposition::Decided { winner }) => (
+            winner,
+            "Match complete",
+            TableClosure::Report {
+                score: session.state.match_score,
+                winner,
+            },
+        ),
+        (PairingStanding::Playing, TableDisposition::Forfeit { loser }) => {
+            // The engine owns what a match forfeit does to the score. If the
+            // commit below fails, the match stays complete and the next tick
+            // finds it `Decided`.
+            let Ok((_, handled)) = session
+                .forfeit_match(loser, MatchForfeitCause::DisconnectedForfeit)
+                .inspect_err(
+                    |error| error!(game = %game_code, ?error, "disconnect forfeit was refused"),
+                )
+            else {
+                return;
+            };
+            let winner = match handled.result.0.waiting_for {
+                engine::types::game_state::WaitingFor::GameOver { winner } => winner,
+                _ => None,
+            };
+            (
+                winner,
+                "Opponent disconnected (grace period expired)",
+                TableClosure::Report {
+                    score: handled.result.0.match_score,
+                    winner,
+                },
+            )
+        }
+        (PairingStanding::Playing, TableDisposition::Deserted) => (
+            None,
+            "Both players disconnected (grace period expired)",
+            TableClosure::Rehost,
+        ),
+        (PairingStanding::Playing, TableDisposition::Unclaimed) => {
+            (None, "No player joined the match", TableClosure::Reclaim)
+        }
+    };
+    let Ok(mut artifact) = terminal_artifact(&session, winner, reason.to_string(), None)
+        .inspect_err(
+            |error| error!(game = %game_code, %error, "hosted table terminal artifact failed"),
+        )
+    else {
+        return;
+    };
+    let committed = commit_full_terminal(
+        game_db,
+        lobby,
+        lobby_subscribers,
+        tournament_hosting,
+        &mut session,
+        &mut artifact,
+        closure,
+    )
+    .await;
+    // Keep the table unless its result is committed, by this commit or by
+    // another path's, in which case only the memory half is left.
+    let deliveries = match recover_committed_terminal(
+        game_db,
+        &table.key,
+        &session,
+        committed.deliveries,
+        committed.retired,
+    ) {
+        Ok(deliveries) => deliveries,
+        Err(error) => {
+            error!(game = %game_code, %error, "hosted table terminal preparation failed");
+            return;
+        }
+    };
+    let routes = remove_current_session_and_routes(
+        state,
+        connections,
+        game_spectators,
+        game_code,
+        OwnedMutexGuard::mutex(&session),
+    )
+    .await;
+    drop(session);
+    if let Some(routes) = routes {
+        send_terminal_deliveries(&routes, deliveries);
+    }
+}
+
+/// What a Full game's terminal commit produced.
+struct TerminalCommit {
+    /// The deliveries, or why there are none.
+    deliveries:
+        Result<Vec<(PlayerId, server_core::CurrentTerminalDelivery)>, TerminalPreparationFailure>,
+    /// Whether this game's exact Full key is retired: the commit landed, or
+    /// the database shows the key no longer active. The one decision the
+    /// settlement, the table closure and the caller's retirement all follow.
+    retired: bool,
+    /// The match end the event's settlement imposed on the session, for the
+    /// caller to publish in place of the game's own completion frame.
+    settled: Option<(u64, server_core::session::ActionResult)>,
+    /// Who decides what a failed commit means for the game.
+    owner: CommitOwner,
+}
+
+/// Who decides what a failed terminal commit means for a Full game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitOwner {
+    /// A game no tournament binds: a route with its own failure path
+    /// ([`retire_after_failed_terminal`]) takes that decision there.
+    Route,
+    /// A hosted table: the handoff's own `retired` is final, and the table's
+    /// closure was applied with it.
+    HostedTable,
+}
+
+/// Commit a Full game's terminal: the one authority every game end at a table
+/// the tournament still binds goes through.
+///
+/// For such a table this is the hosted-result handoff. The pairing's standing is
+/// read, the terminal committed and `closure` applied to the tournament inside
+/// one lobby → hosting critical section, and a drop's forfeit and an event's
+/// expiry change the standing under the lobby guard too. So either lands wholly
+/// before the handoff or wholly after it:
+///
+/// - Before: the pairing is settled. The settled outcome (the bracket's
+///   winner, or none for an event that ended) is staged on a copy of the
+///   session's match, and the terminal built from it. Once that terminal is
+///   durable the session takes the settlement, so the terminal, its final
+///   views and the completion frame the caller publishes all carry that one
+///   outcome, and the tournament only forgets the table. If the commit fails
+///   while the game is still active, the session is left untouched and the
+///   table stays bound.
+/// - After: the bracket holds this result, which a later drop does not
+///   replace, and an expiry finds no table left to retire.
+///
+/// A commit the store refuses retires the table only once a read shows its
+/// lifetime is no longer active, and the terminal is then presented once more
+/// ([`present_refused_hosted_terminal`]). The tournament is handed only what
+/// that shows the store holds: the table's own terminal (`closure`), another
+/// attempt's terminal (its result), or no terminal (no result, re-host). A
+/// lifetime that is still active, or one whose terminal cannot be shown, keeps
+/// its table bound.
+///
+/// `artifact` is replaced by the settled terminal once that is committed.
+/// Otherwise it is left as it was, and a caller that retries goes through the
+/// handoff again, which stages the settlement afresh.
+///
+/// Callers hold the game's session guard (session → lobby is in the lock
+/// order) but never the registry. A game that is not a hosted table takes no
+/// guard across its commit.
+#[allow(clippy::too_many_arguments)]
+async fn commit_full_terminal(
+    game_db: &SharedGameDb,
+    lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
+    tournament_hosting: &SharedTournamentHosting,
+    session: &mut GameSession,
+    artifact: &mut persistence::FullTerminalArtifact,
+    closure: TableClosure,
+) -> TerminalCommit {
+    let mut broker = lobby.lock().await;
+    let mut hosting = tournament_hosting.lock().await;
+    let Some((code, pairing_id)) = hosting.tournament_for_session(&artifact.key) else {
+        drop(hosting);
+        drop(broker);
+        let deliveries = prepare_full_terminal_with_commit_status(game_db, artifact.clone()).await;
+        return TerminalCommit {
+            retired: terminal_retired(game_db, &artifact.key, &deliveries),
+            deliveries,
+            settled: None,
+            owner: CommitOwner::Route,
+        };
+    };
+    let key = artifact.key.clone();
+    // A settlement is staged, and its terminal built from the staged match:
+    // the session takes it only once the terminal is durable, so a commit
+    // that fails leaves the match exactly as the database still has it.
+    let (closure, staged) = match pairing_standing(&broker, &hosting, &code, pairing_id, &key) {
+        PairingStanding::Playing => (closure, None),
+        PairingStanding::Settled { winner, by } => {
+            let reason = by.reason().to_string();
+            let staged = session.stage_settlement(winner).and_then(|staged| {
+                let rebuilt = match &staged {
+                    Some(staged) => terminal_artifact_at(
+                        session,
+                        staged.state(),
+                        staged.revision(),
+                        winner,
+                        reason,
+                        None,
+                    ),
+                    None => terminal_artifact(session, winner, reason, None),
+                }?;
+                Ok((staged, rebuilt))
+            });
+            match staged {
+                Ok(staged) => (TableClosure::Forget, Some(staged)),
+                Err(error) => {
+                    return TerminalCommit {
+                        deliveries: Err(TerminalPreparationFailure::BeforeTerminalCommit(format!(
+                            "Could not apply the tournament's settlement: {error}"
+                        ))),
+                        retired: false,
+                        settled: None,
+                        owner: CommitOwner::HostedTable,
+                    };
+                }
+            }
+        }
+    };
+    let committing = match &staged {
+        Some((_, rebuilt)) => rebuilt.clone(),
+        None => artifact.clone(),
+    };
+    let deliveries = prepare_full_terminal_with_commit_status(game_db, committing.clone()).await;
+    let landed = match &deliveries {
+        Ok(_) | Err(TerminalPreparationFailure::AfterTerminalCommit(_)) => {
+            Some(SecondPresentation::OwnCommit)
+        }
+        Err(TerminalPreparationFailure::BeforeTerminalCommit(_)) => {
+            present_refused_hosted_terminal(game_db, &key, committing).await
+        }
+    };
+    // The tournament is handed only what the store shows this lifetime
+    // committed: the table's own terminal, another attempt's, or none.
+    let own_commit = matches!(landed, Some(SecondPresentation::OwnCommit));
+    let closure = match landed {
+        Some(SecondPresentation::OwnCommit) => Some(closure),
+        Some(SecondPresentation::Found(display)) => {
+            Some(closure.of_found_terminal(display.winner, session.state.match_score))
+        }
+        Some(SecondPresentation::Absent) => Some(closure.with_no_terminal()),
+        Some(SecondPresentation::Undetermined) | None => None,
+    };
+    let retired = closure.is_some();
+    let mut settled = None;
+    if let Some(closure) = closure {
+        // Only the table's own terminal carries the staged settlement.
+        if own_commit {
+            if let Some((staged, rebuilt)) = staged {
+                *artifact = rebuilt;
+                settled = staged.map(|staged| session.apply_settlement(staged));
+            }
+        }
+        if apply_table_closure(&mut broker, &mut hosting, &key, closure) {
+            broadcast_hosted_tournament(&broker, &hosting, lobby_subscribers, &code).await;
+        }
+    }
+    TerminalCommit {
+        deliveries,
+        retired,
+        settled,
+        owner: CommitOwner::HostedTable,
+    }
+}
+
+/// Whether a terminal commit left `key` retired. A commit error can be
+/// indeterminate: only the database can say whether this lifetime is over,
+/// and if it is the game is over for good. A failed read keeps the game.
+fn terminal_retired(
+    game_db: &SharedGameDb,
+    key: &server_core::FullSessionKey,
+    deliveries: &Result<
+        Vec<(PlayerId, server_core::CurrentTerminalDelivery)>,
+        TerminalPreparationFailure,
+    >,
+) -> bool {
+    match deliveries {
+        Ok(_) | Err(TerminalPreparationFailure::AfterTerminalCommit(_)) => true,
+        Err(TerminalPreparationFailure::BeforeTerminalCommit(_)) => matches!(
+            game_db.load_active_full_key(&key.game_code),
+            Ok(active) if active.as_ref() != Some(key)
+        ),
+    }
+}
+
+/// Tell the tournament that hosted game `key` is over, and release its table.
+/// A result goes in through `report_result_system`. Returns whether `key` was
+/// a hosted table, so its view has changed.
+fn apply_table_closure(
+    broker: &mut Broker,
+    hosting: &mut server_core::TournamentHostingManager,
+    key: &server_core::FullSessionKey,
+    closure: TableClosure,
+) -> bool {
+    let Some((code, pairing_id)) = hosting.tournament_for_session(key) else {
+        return false;
+    };
+    let outcome = closure.label();
+    match closure {
+        TableClosure::Report { score, winner } => {
+            let players = broker
+                .tournaments()
+                .get(&code)
+                .and_then(|meta| meta.pairing(pairing_id))
+                .map(|pairing| pairing.players.clone());
+            match players {
+                Some(players) if players.len() == 2 => {
+                    let result = tournament_pod_outcome(&players, score, winner);
+                    if let Err(error) = broker
+                        .tournaments_mut()
+                        .report_result_system(&code, pairing_id, result, &SysEnv)
+                    {
+                        warn!(
+                            tournament = %code,
+                            pairing = pairing_id,
+                            %error,
+                            "hosted game-over report rejected by tournament core"
+                        );
+                    }
+                }
+                _ => warn!(
+                    tournament = %code,
+                    pairing = pairing_id,
+                    "hosted pairing missing at game-over handoff; dropping binding"
+                ),
+            }
+            hosting.forget(key);
+        }
+        TableClosure::Rehost => {
+            hosting.queue_rehost(key);
+        }
+        TableClosure::Reclaim => {
+            hosting.reclaim_unclaimed(key);
+        }
+        TableClosure::Forget => {
+            hosting.forget(key);
+        }
+    }
+    info!(
+        tournament = %code,
+        pairing = pairing_id,
+        game = %key.game_code,
+        outcome,
+        "closed hosted tournament table"
+    );
+    true
+}
+
+/// The deliveries of a terminal commit whose outcome a caller must act on. A
+/// commit that landed (only reading its deliveries back failed), or one the
+/// database showed no longer active (`retired`, the commit's own decision,
+/// never a second read), has ended this game for good: `Ok`,
+/// with whatever stored deliveries can be read, so the caller retires the
+/// session rather than strand it. `Ok` decides retirement, never whether the
+/// list is empty: every read can fail, and a later reconnect reads the stored
+/// result. Only a commit that did not land, with the key still active, is an
+/// error the caller reports while keeping the game.
+fn recover_committed_terminal(
+    game_db: &SharedGameDb,
+    key: &server_core::FullSessionKey,
+    session: &GameSession,
+    committed: Result<
+        Vec<(PlayerId, server_core::CurrentTerminalDelivery)>,
+        TerminalPreparationFailure,
+    >,
+    retired: bool,
+) -> Result<Vec<(PlayerId, server_core::CurrentTerminalDelivery)>, String> {
+    match committed {
+        Ok(deliveries) => Ok(deliveries),
+        Err(TerminalPreparationFailure::AfterTerminalCommit(error)) => {
+            error!(game = %key.game_code, %error, "terminal delivery failed after its commit");
+            Ok(stored_terminal_deliveries(game_db, key, session))
+        }
+        Err(TerminalPreparationFailure::BeforeTerminalCommit(error)) if retired => {
+            error!(game = %key.game_code, %error, "terminal preparation failed, but this Full key is no longer active");
+            Ok(stored_terminal_deliveries(game_db, key, session))
+        }
+        Err(TerminalPreparationFailure::BeforeTerminalCommit(error)) => Err(error),
+    }
+}
+
+/// The terminal result already stored for `key`, for each seat of `session`
+/// that has one.
+fn stored_terminal_deliveries(
+    game_db: &SharedGameDb,
+    key: &server_core::FullSessionKey,
+    session: &GameSession,
+) -> Vec<(PlayerId, server_core::CurrentTerminalDelivery)> {
+    session
+        .player_tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| !token.is_empty())
+        .filter_map(|(seat, token)| {
+            let player = PlayerId(seat as u8);
+            match game_db.current_terminal_delivery_for_recipient(key, player, token) {
+                Ok(delivery) => delivery.map(|delivery| (player, delivery)),
+                Err(error) => {
+                    warn!(game = %key.game_code, ?player, %error, "could not load a stored terminal delivery");
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Send lobby subscribers the current view of tournament `code` after a change
+/// the server made itself: a hosted table appearing, or its result. Changes a
+/// player makes are broadcast by the broker.
+async fn broadcast_hosted_tournament(
+    broker: &LobbyGuard<'_>,
+    hosting: &server_core::TournamentHostingManager,
+    lobby_subscribers: &SharedLobbySubscribers,
+    code: &str,
+) {
+    let Some(meta) = broker.tournaments().get(code) else {
+        return;
+    };
+    let mut view = lobby_broker::protocol::TournamentView::from(meta);
+    hosting.overlay_game_codes(Some(meta), code, &mut view);
+    broadcast_to_lobby_subscribers(
+        broker,
+        lobby_subscribers,
+        ServerMessage::TournamentUpdate {
+            code: code.to_string(),
+            view,
+        },
+    )
+    .await;
 }
 
 /// Everything a retirement route needs to settle a draft pairing: the
@@ -9802,8 +11315,16 @@ fn initialize_tournament_match_runtime(
     game_db: &SharedGameDb,
     spawn: &server_core::TournamentMatchSpawn,
 ) -> Result<server_core::FullSessionKey, String> {
+    // The table's origin is durable with its key, so a restart, which ends
+    // the event, still knows this generation must end with no result.
     let full_key = game_db
-        .create_full_session_key(&spawn.game_code)
+        .create_hosted_full_session_key(
+            &spawn.game_code,
+            &persistence::HostedTableOrigin {
+                tournament_code: spawn.code.clone(),
+                pairing_id: spawn.pairing_id,
+            },
+        )
         .map_err(|error| format!("Failed to bind tournament match identity: {error}"))?;
     // Creation window: this game was just spawned and no handle has been handed
     // out, so the synchronous exclusive accessor is the right one.
@@ -9817,13 +11338,19 @@ fn initialize_tournament_match_runtime(
     Ok(full_key)
 }
 
+#[derive(Clone, Copy)]
 enum TournamentSpawnSource {
+    /// An accepted round or deck action: every ready pairing's first table.
     AcceptedAction,
+    /// The background worker: pairings still waiting for a first table, and
+    /// those whose table ended with no result.
     PendingRehost,
+    /// An entrant with no table claiming their seat: only their own pairing.
+    Claim(lobby_broker::tournament::PairingId),
 }
 
-/// Serve ready pairings following an accepted round/deck action, or serve
-/// only previously hosted pairings queued for recovery by the reaper.
+/// Serve ready pairings following an accepted round/deck action, the pairings
+/// queued for the background worker, or a claimant's own pairing.
 ///
 /// Lock order is **lobby → tournament_hosting → game registry**: both the lobby
 /// and hosting guards are taken (owned) up front so the synchronous creation
@@ -9840,11 +11367,15 @@ enum TournamentSpawnSource {
 /// `ReportGate::Hosted`. Idempotent: `hostable_pairings` returns only
 /// fully-decked pending pairings and the manager skips pairings it already
 /// serves, so it is safe to call after every state-changing tournament mutation.
+///
+/// Tables are created in batches of [`TOURNAMENT_SPAWN_BATCH`], releasing every
+/// lock in between, so a large round cannot stall the lobby while it deals.
 #[allow(clippy::too_many_arguments)]
 async fn maybe_spawn_tournament_matches(
     code: &str,
     source: TournamentSpawnSource,
     lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
     game_state: &SharedState,
     db: &SharedDb,
     combos: &SharedComboTable,
@@ -9853,6 +11384,56 @@ async fn maybe_spawn_tournament_matches(
     game_db: &SharedGameDb,
     max_games: usize,
 ) {
+    // Each pairing is tried once per call, so one that cannot be hosted never
+    // holds up the batches behind it.
+    let mut attempted = HashSet::new();
+    while spawn_tournament_batch(
+        code,
+        source,
+        &mut attempted,
+        lobby,
+        lobby_subscribers,
+        game_state,
+        db,
+        combos,
+        tournament_hosting,
+        executor,
+        game_db,
+        max_games,
+    )
+    .await
+    .is_continue()
+    {}
+}
+
+/// How many hosted tables one lock hold may create.
+const TOURNAMENT_SPAWN_BATCH: usize = 4;
+
+/// Create one batch of tables. `Break` when no untried pairing or no table slot
+/// is left. A pairing's first table takes any free slot; every one selected is
+/// queued first, so one that gets no table, because the server filled up or
+/// its game failed, is retried by the background worker. A pairing with
+/// unplayable decks is dropped. A later table, the worker's re-host after a
+/// result-less end or a claim reopening a reclaimed pairing, is admitted only
+/// by the event's reopen allowance
+/// ([`server_core::TournamentHostingManager::reopen_allowance`]) and waits
+/// [`server_core::REOPENED_TABLE_TTL`] for an entrant. A later table that is
+/// not admitted is left as it was.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_tournament_batch(
+    code: &str,
+    source: TournamentSpawnSource,
+    attempted: &mut HashSet<lobby_broker::tournament::PairingId>,
+    lobby: &SharedLobby,
+    lobby_subscribers: &SharedLobbySubscribers,
+    game_state: &SharedState,
+    db: &SharedDb,
+    combos: &SharedComboTable,
+    tournament_hosting: &SharedTournamentHosting,
+    executor: &game_executor::GameExecutor,
+    game_db: &SharedGameDb,
+    max_games: usize,
+) -> ControlFlow<()> {
     let code_owned = code.to_string();
     let card_db = db.clone();
     let combo_table = combos.clone();
@@ -9861,24 +11442,76 @@ async fn maybe_spawn_tournament_matches(
     let mut hosting_guard = tournament_hosting.clone().lock_owned().await;
 
     // Keep the readiness snapshot stable through admission and bind. A
-    // recovery tick may only select IDs released by a result-less teardown.
-    let ready = match source {
+    // worker tick may only select queued IDs.
+    let (first, later, later_opening) = match source {
         TournamentSpawnSource::AcceptedAction => {
-            hosting_guard.unserved_ready_matches(code, lobby_guard.tournaments())
+            let ready = hosting_guard.unserved_ready_matches(code, lobby_guard.tournaments());
+            (
+                hosting_guard.first_tables(code, ready),
+                Vec::new(),
+                server_core::TableOpening::Rehost,
+            )
         }
         TournamentSpawnSource::PendingRehost => {
-            hosting_guard.pending_rehost_matches(code, lobby_guard.tournaments())
+            let (waiting, rehosts) =
+                hosting_guard.pending_rehost_matches(code, lobby_guard.tournaments());
+            (waiting, rehosts, server_core::TableOpening::Rehost)
+        }
+        TournamentSpawnSource::Claim(pairing_id) => {
+            let own: Vec<_> = hosting_guard
+                .unserved_ready_matches(code, lobby_guard.tournaments())
+                .into_iter()
+                .filter(|pairing| pairing.pairing_id == pairing_id)
+                .collect();
+            if hosting_guard.reopens(code, pairing_id) {
+                // A claim reopening a reclaimed pairing waits out the cooldown
+                // a claimed table nobody attached to started.
+                let own = if hosting_guard.may_claim(code, pairing_id, Instant::now()) {
+                    own
+                } else {
+                    Vec::new()
+                };
+                (Vec::new(), own, server_core::TableOpening::Claim)
+            } else {
+                (own, Vec::new(), server_core::TableOpening::Claim)
+            }
         }
     };
-    if ready.is_empty() {
-        return;
+    let untried = |pairings: Vec<lobby_broker::tournament::HostablePairing>| -> Vec<_> {
+        pairings
+            .into_iter()
+            .filter(|pairing| !attempted.contains(&pairing.pairing_id))
+            .collect()
+    };
+    let (mut first, later) = (untried(first), untried(later));
+    hosting_guard.queue_waiting(code, first.iter().map(|pairing| pairing.pairing_id));
+    // Ordinary rooms may still take these before the registry is ours again;
+    // `spawn_ready_matches` holds the real ceiling.
+    let free_games = max_games.saturating_sub(game_state.lock().await.game_count());
+    let slots = hosting_guard.open_table_slots(max_games).min(free_games);
+    first.truncate(TOURNAMENT_SPAWN_BATCH.min(slots));
+    let admitted = hosting_guard
+        .reopen_allowance(code, later_opening, slots - first.len())
+        .min(TOURNAMENT_SPAWN_BATCH - first.len());
+    let mut openings: HashMap<_, _> = first
+        .iter()
+        .map(|pairing| (pairing.pairing_id, server_core::TableOpening::First))
+        .collect();
+    let mut ready = first;
+    for pairing in later.into_iter().take(admitted) {
+        openings.insert(pairing.pairing_id, later_opening);
+        ready.push(pairing);
     }
+    if ready.is_empty() {
+        return ControlFlow::Break(());
+    }
+    attempted.extend(ready.iter().map(|pairing| pairing.pairing_id));
 
     let (game_guard, closure_out) = executor
         .with_registry(game_state, move |game_mgr| {
             // 1. Create + start a game for each newly-ready pairing. These are
             //    NOT yet hosted or bound.
-            let spawns = server_core::TournamentHostingManager::spawn_ready_matches(
+            let outcome = server_core::TournamentHostingManager::spawn_ready_matches(
                 &code_owned,
                 ready,
                 game_mgr,
@@ -9886,8 +11519,9 @@ async fn maybe_spawn_tournament_matches(
                 &combo_table,
                 max_games,
             );
+            hosting_guard.drop_refused(&code_owned, &outcome.refused);
             let mut count = 0usize;
-            for spawn in spawns {
+            for spawn in outcome.spawns {
                 // 2. Bind the Full runtime; on failure roll the game back and
                 //    keep any pending recovery for a later tick.
                 let key = match initialize_tournament_match_runtime(game_mgr, &persistence, &spawn)
@@ -9916,7 +11550,17 @@ async fn maybe_spawn_tournament_matches(
                     &SysEnv,
                 ) {
                     Ok(_generation) => {
-                        hosting_guard.bind(&spawn.code, spawn.pairing_id, key, spawn.seats);
+                        let opening = openings
+                            .get(&spawn.pairing_id)
+                            .copied()
+                            .unwrap_or(server_core::TableOpening::First);
+                        hosting_guard.bind_opened(
+                            &spawn.code,
+                            spawn.pairing_id,
+                            key,
+                            spawn.seats,
+                            opening,
+                        );
                         count += 1;
                     }
                     Err(error) => {
@@ -9941,7 +11585,11 @@ async fn maybe_spawn_tournament_matches(
     drop(lobby_guard);
     if spawn_count > 0 {
         info!(tournament = %code, count = spawn_count, "spawned hosted tournament match(es)");
+        let broker = lobby.lock().await;
+        let hosting = tournament_hosting.lock().await;
+        broadcast_hosted_tournament(&broker, &hosting, lobby_subscribers, code).await;
     }
+    ControlFlow::Continue(())
 }
 
 /// Sends each seat sender its own `DraftStateUpdate`, its view with the
@@ -14635,7 +16283,7 @@ mod fifo_scheduler_tests {
 
     async fn cleanup(fx: &Fixture, reaper: &mut StaleSessionReaper) {
         reaper
-            .cleanup_if_due(&fx.scheduler, None, &fx.scheduler.game_db)
+            .cleanup_if_due(&fx.scheduler, None, &fx.scheduler.game_db, &[])
             .await;
     }
 
@@ -15575,7 +17223,9 @@ mod fifo_scheduler_tests {
             }
             let armed = pick_timer_id(&fx, &code).await.expect("the restored timer");
             let conn = faulted.then(|| fault(&fx.db_path, Some(&code)));
-            advance_secs(3).await;
+            // The countdown starts, reading its deadline, before the clock moves.
+            yield_a_few().await;
+            advance_secs(2).await;
             drop(fx.scheduler.draft_state.lock().await);
             if let Some(conn) = conn {
                 for sender in senders.iter_mut() {
@@ -17734,7 +19384,7 @@ mod fifo_scheduler_tests {
             assert_eq!(row_marks(&fx, code)[1], true);
         }
         release(conn);
-        reaper.cleanup_if_due(s, None, &s.game_db).await;
+        reaper.cleanup_if_due(s, None, &s.game_db, &[]).await;
         assert!(reaper.failed.is_empty());
         for code in &codes {
             assert!(s.draft_state.lock().await.sessions.contains_key(code));
@@ -18983,7 +20633,9 @@ mod fifo_scheduler_tests {
         let (code, tokens, mut receivers) = restored_window(&fx, 2, 7).await;
         let armed = pick_timer_id(&fx, &code).await.unwrap();
         let late_card = committed_card(&fx, &code, 7).await;
-        advance_secs(3).await;
+        // The countdown starts, reading its deadline, before the clock moves.
+        yield_a_few().await;
+        advance_secs(2).await;
         drop(fx.scheduler.draft_state.lock().await);
         // The expiry auto-picked seat 7, opened the next window and re-armed.
         assert_eq!(saved_pools(&fx, &code), vec![1; 8]);
@@ -19025,7 +20677,9 @@ mod fifo_scheduler_tests {
             &command(&fx, &code, &tokens[7], Some(1), 5, pick(7, card)).await
         ));
         release(conn);
-        advance_secs(3).await;
+        // The countdown starts, reading its deadline, before the clock moves.
+        yield_a_few().await;
+        advance_secs(2).await;
         drop(fx.scheduler.draft_state.lock().await);
         // The expiry committed seat 7's pick and staged nothing on the core
         // that commit made.
@@ -19110,7 +20764,9 @@ mod fifo_scheduler_tests {
         let mut expected = prior.clone();
         draft_core::session::apply(&mut expected, forced, None).expect("the decision applies");
         assert_ne!(expected, prior);
-        advance_secs(76).await;
+        // The countdown starts, reading its deadline, before the clock moves.
+        yield_a_few().await;
+        advance_secs(75).await;
         let after = committed_core(&fx, &pod.code).await;
         assert_eq!(after, expected);
         assert!(!pending(&fx, &pod.code).await);
@@ -19136,7 +20792,9 @@ mod fifo_scheduler_tests {
         ));
         assert_eq!(committed_core(&fx, &pod.code).await, prior);
         release(conn);
-        advance_secs(76).await;
+        // The countdown starts, reading its deadline, before the clock moves.
+        yield_a_few().await;
+        advance_secs(75).await;
         let after = committed_core(&fx, &pod.code).await;
         assert_eq!(after, expected);
         assert!(!pending(&fx, &pod.code).await);
@@ -19563,7 +21221,7 @@ async fn broadcast_game_started(
 }
 
 async fn require_host(identity: &SocketIdentity, socket: &mut NegotiatedSocket) -> Result<(), ()> {
-    if identity.player_id != Some(PlayerId(0)) {
+    if !identity.is_host() {
         let msg = ServerMessage::error("Only the host can modify seats.".to_string());
         let _ = socket.enqueue_reply(msg);
         return Err(());
@@ -19679,7 +21337,7 @@ async fn broadcast_ai_results(
     )
     .await;
     publisher
-        .publish_ai(executor, ai_results)
+        .publish_ai(executor, ai_results, false)
         .await
         .finish(executor)
         .await;
@@ -19827,7 +21485,7 @@ async fn run_contest_driver(
         let persistence = game_db.clone();
         let persistence_executor = executor.clone();
         let existing_terminal = pending_terminal.clone();
-        let (session, tick) = executor
+        let (mut session, tick) = executor
             .with_session(session, move |session| {
                 let progress = session.contest_progress();
                 let done = !session.contest_active();
@@ -19883,6 +21541,39 @@ async fn run_contest_driver(
             terminal,
         ) = tick;
 
+        // The terminal is committed before anything of this tick is published,
+        // so a hosted match the tournament settled is published as settled, in
+        // place of the transitions that ended the game.
+        let mut terminal = match terminal {
+            Ok(Some(mut artifact)) => {
+                let score = session.state.match_score;
+                let commit = commit_full_terminal(
+                    &game_db,
+                    &lobby,
+                    &lobby_subscribers,
+                    &tournament_hosting,
+                    &mut session,
+                    &mut artifact,
+                    TableClosure::Report {
+                        score,
+                        winner: game_over_winner.flatten(),
+                    },
+                )
+                .await;
+                Ok(Some((artifact, commit)))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let transitions = match &mut terminal {
+            Ok(Some((_, commit))) => match commit.settled.take() {
+                Some((revision, settled)) => {
+                    vec![AiTransition::from_action_result(revision, settled)]
+                }
+                None => drain.transitions,
+            },
+            _ => drain.transitions,
+        };
         broadcast_ai_results(
             &executor,
             &connections,
@@ -19890,7 +21581,7 @@ async fn run_contest_driver(
             full_key.clone(),
             player_count,
             eliminated,
-            drain.transitions,
+            transitions,
             rewind_targets,
         )
         .await;
@@ -19910,14 +21601,16 @@ async fn run_contest_driver(
         }
 
         match terminal {
-            Ok(Some(artifact)) => {
+            Ok(Some((artifact, commit))) => {
                 let terminal_key = artifact.key.clone();
-                pending_terminal = Some(artifact.clone());
-                match prepare_full_terminal_with_commit_status(&game_db, artifact).await {
+                let retired = commit.retired;
+                let committed = commit.deliveries;
+                // A retry commits exactly what this attempt did, including an
+                // outcome the tournament settled.
+                pending_terminal = Some(artifact);
+                match committed {
                     Ok(deliveries) => {
-                        // Capture the final match tally before the session is
-                        // dropped; the hosted tournament handoff needs it.
-                        let match_score = session.state.match_score;
+                        retain_ended_game(&state, &session).await;
                         let expected = Arc::clone(OwnedMutexGuard::mutex(&session));
                         drop(session);
                         if session_is_current(&*state.lock().await, &game_code, &expected) {
@@ -19940,14 +21633,6 @@ async fn run_contest_driver(
                             )
                             .await;
                         }
-                        report_tournament_game_over(
-                            &tournament_hosting,
-                            &lobby,
-                            &terminal_key,
-                            match_score,
-                            game_over_winner.flatten(),
-                        )
-                        .await;
                         if let Some(routes) = remove_current_session_and_routes(
                             &state,
                             &connections,
@@ -19968,23 +21653,12 @@ async fn run_contest_driver(
                         }
                         return;
                     }
-                    // The commit never landed, or its outcome is unknown: only the
-                    // database can say whether this exact Full key is still active.
+                    // The commit never landed, or its outcome is unknown: the
+                    // handoff's one read of the database decided whether this
+                    // exact Full key is still active.
                     Err(TerminalPreparationFailure::BeforeTerminalCommit(error)) => {
                         error!(game = %game_code, %error, "contest terminal preparation failed");
-                        let persistence = game_db.clone();
-                        let code = game_code.clone();
-                        let admission = executor.admit_persistence_io().await;
-                        let current = tokio::task::spawn_blocking(move || {
-                            let _admission = admission;
-                            persistence.load_active_full_key(&code)
-                        })
-                        .await;
-                        let still_active = matches!(
-                            current,
-                            Ok(Ok(Some(active_key))) if active_key == terminal_key
-                        );
-                        if !still_active {
+                        if retired {
                             // Retired elsewhere (or committed despite the error): the game
                             // is over for good, so retire it in memory too rather than
                             // retry a commit that can never apply.
@@ -19992,6 +21666,12 @@ async fn run_contest_driver(
                                 game = %game_code,
                                 "terminal preparation did not leave this Full key active; retiring the room"
                             );
+                            // The hosted handoff already closed the binding using
+                            // what the store held, including queuing a rehost when
+                            // an unresolved pairing had no stored terminal.
+                            let deliveries =
+                                stored_terminal_deliveries(&game_db, &terminal_key, &session);
+                            retain_ended_game(&state, &session).await;
                             retire_abandoned_game_routes(
                                 &state,
                                 &connections,
@@ -20015,7 +21695,7 @@ async fn run_contest_driver(
                                     },
                                 ),
                                 session,
-                                Vec::new(),
+                                deliveries,
                             )
                             .await;
                             return;
@@ -20128,6 +21808,7 @@ async fn broadcast_takeback_approved(
                 state: &state,
                 events: std::borrow::Cow::Borrowed(&[]),
                 log_entries: &[],
+                saying: false,
                 decision: Some(game_executor::DecisionInputs {
                     legal_actions: &legal_actions,
                     spell_costs: &spell_costs,
@@ -20180,7 +21861,10 @@ fn concession_takeback_notices(
 #[derive(Debug)]
 enum GameSubmission {
     Action(GameAction),
-    Interaction(InteractionSubmission),
+    Interaction {
+        submission: InteractionSubmission,
+        at_ms: Option<u64>,
+    },
 }
 
 /// A normal human-only transition is projected in its mutation work unit.
@@ -20192,6 +21876,7 @@ struct AppliedHumanSubmission {
     takeback_after: Option<ServerMessage>,
     publisher: game_executor::StateUpdatePublisher,
     ai: std::ops::ControlFlow<AiRunOutcome, server_core::session::AiRunCursor>,
+    is_saying: bool,
 }
 
 /// Maps engine and lifecycle session refusals onto their ordinary response
@@ -20202,6 +21887,19 @@ fn session_action_error_message(error: SessionActionError) -> ServerMessage {
         SessionActionError::Rejected(rejection) => ServerMessage::ActionRejected { rejection },
         SessionActionError::RequestRejected(reason) => ServerMessage::RequestRejected { reason },
         SessionActionError::Operational(error) => ServerMessage::error(error),
+    }
+}
+
+/// The export frame for `state`: its trusted envelope, or the reason it could
+/// not be serialized.
+fn authoritative_state_export(state: &GameState) -> ServerMessage {
+    let mut snapshot = state.clone();
+    snapshot.capture_rng_word_pos();
+    match js_safe_json::to_string(&TrustedGameStateEnvelope::capture(snapshot)) {
+        Ok(state) => ServerMessage::AuthoritativeStateExport { state },
+        Err(error) => ServerMessage::AuthoritativeStateExportFailed {
+            message: format!("Failed to serialize authoritative game state: {error}"),
+        },
     }
 }
 
@@ -20225,6 +21923,12 @@ fn operation_failed_message(
         }
         ClientMessage::ExportAuthoritativeState => {
             Some(ServerMessage::AuthoritativeStateExportFailed { message: message.into() })
+        }
+        ClientMessage::SayPhraseExpiry { request_id, .. } => {
+            Some(ServerMessage::SayPhraseExpiryFailed {
+                request_id: *request_id,
+                message: message.into(),
+            })
         }
         ClientMessage::PreviewInteraction { request } => {
             Some(ServerMessage::InteractionPreviewFailed {
@@ -20317,7 +22021,7 @@ impl GameSubmission {
     fn kind(&self) -> &'static str {
         match self {
             GameSubmission::Action(_) => "action",
-            GameSubmission::Interaction(_) => "interaction",
+            GameSubmission::Interaction { .. } => "interaction",
         }
     }
 
@@ -20341,7 +22045,7 @@ impl GameSubmission {
                     })
                 })
             }
-            GameSubmission::Interaction(submission) => {
+            GameSubmission::Interaction { submission, .. } => {
                 guard_interaction_submission_payload(submission).map_err(|_reason| {
                     Box::new(ServerMessage::ActionRejected {
                         rejection: ActionRejection::new(
@@ -20457,11 +22161,9 @@ async fn handle_full_concession(
     db: &SharedDb,
     combos: &SharedComboTable,
 ) {
-    let (Some(game_code), Some(player_token), Some(player)) = (
-        identity.game_code.clone(),
-        identity.player_token.clone(),
-        identity.player_id,
-    ) else {
+    let (Some(game_code), Some(player_token)) =
+        (identity.game_code.clone(), identity.player_token.clone())
+    else {
         let message = match scope {
             ConcessionScope::Game => ServerMessage::ActionFailed {
                 message: "Not in a game".to_string(),
@@ -20473,13 +22175,13 @@ async fn handle_full_concession(
     };
     let lock_start = Instant::now();
     let session = lock_session(state, &game_code).await.ok();
-    let current = match session.as_deref() {
+    let seat = match session.as_deref() {
         Some(session) => {
-            full_socket_is_current_while_state_locked(session, connections, identity, tx).await
+            current_full_seat_while_state_locked(session, connections, identity, tx).await
         }
-        None => false,
+        None => None,
     };
-    let result = if current {
+    let result = if let Some(player) = seat {
         let session = session.expect("the authority gate proved the session exists");
         let persistence = game_db.clone();
         let persistence_executor = context.game_executor.clone();
@@ -20487,7 +22189,12 @@ async fn handle_full_concession(
         let (session, result) = context
             .game_executor
             .with_session(session, move |session| {
-                let (revision, HandledAction { result, takeback }) = match scope {
+                let (
+                    revision,
+                    HandledAction {
+                        result, takeback, ..
+                    },
+                ) = match scope {
                     ConcessionScope::Game => {
                         let handled = session.handle_action_with_card_db_outcome(
                             &player_token,
@@ -20556,7 +22263,7 @@ async fn handle_full_concession(
                 ))
             })
             .await;
-        result.map(|result| (session, result))
+        result.map(|result| (session, player, result))
     } else {
         Err(SessionActionError::Operational(
             FULL_SOCKET_AUTHORITY_REJECTION.to_string(),
@@ -20564,6 +22271,7 @@ async fn handle_full_concession(
     };
     let (
         lease,
+        player,
         (revision, result, takeback, winner, terminal, rewinds, full_key, player_count, ai),
     ) = match result {
         Ok(result) => result,
@@ -20611,10 +22319,12 @@ async fn handle_full_concession(
                 lobby,
                 tournament_hosting,
                 connections,
+                game_spectators,
                 game_db,
                 game_code,
                 "concede",
                 lock_start,
+                false,
                 draft_spectators,
                 lobby_subscribers,
                 db,
@@ -20654,11 +22364,56 @@ async fn handle_full_concession(
     // through retirement and fan-out, but release it before draft reporting.
     #[cfg(test)]
     context.socket_hooks.before_terminal_prepare().await;
+    let (mut lease, mut revision, mut result) = (lease, revision, result);
     let deliveries = match terminal {
-        Some(artifact) => {
-            match prepare_full_terminal_with_commit_status(game_db, artifact.clone()).await {
-                Ok(deliveries) => Some(deliveries),
-                Err(failure) => {
+        Some(mut artifact) => {
+            let committed = commit_full_terminal(
+                game_db,
+                lobby,
+                lobby_subscribers,
+                tournament_hosting,
+                &mut lease,
+                &mut artifact,
+                TableClosure::Report {
+                    score: match_score,
+                    winner,
+                },
+            )
+            .await;
+            // A settled hosted match is published as settled: one outcome in
+            // every frame.
+            if let Some((settled_revision, settled)) = committed.settled {
+                revision = settled_revision;
+                result = settled;
+            }
+            match (committed.deliveries, committed.owner) {
+                (Ok(deliveries), _) => Some(deliveries),
+                // The handoff decided a hosted table's retirement with its
+                // closure.
+                (Err(failure), CommitOwner::HostedTable) => {
+                    let (message, lease) = retire_after_failed_hosted_terminal(
+                        failure,
+                        committed.retired,
+                        lease,
+                        state,
+                        &draft,
+                        tournament_hosting,
+                        lobby,
+                        connections,
+                        game_spectators,
+                        &game_code,
+                        &full_key,
+                        TournamentHandoff::Report {
+                            match_score,
+                            winner,
+                        },
+                    )
+                    .await;
+                    answer_failure(message);
+                    drop(lease);
+                    return;
+                }
+                (Err(failure), CommitOwner::Route) => {
                     let (message, lease) = retire_after_failed_terminal(
                         failure,
                         lease,
@@ -20666,6 +22421,8 @@ async fn handle_full_concession(
                         &draft,
                         tournament_hosting,
                         lobby,
+                        connections,
+                        game_spectators,
                         game_db,
                         &game_code,
                         &full_key,
@@ -20684,6 +22441,8 @@ async fn handle_full_concession(
         }
         None => None,
     };
+    // Whether a terminal was committed, not whether its deliveries could be
+    // read back: a committed terminal has retired this exact lifetime.
     let retire = deliveries.is_some();
     let deliveries = deliveries.unwrap_or_default();
     let mut publisher = game_executor::StateUpdatePublisher::capture(
@@ -20735,6 +22494,8 @@ async fn handle_full_concession(
             &draft,
             tournament_hosting,
             lobby,
+            connections,
+            game_spectators,
             &game_code,
             &expected,
             &full_key,
@@ -20769,10 +22530,14 @@ async fn handle_full_game_submission(
     game_db: &SharedGameDb,
     game_spectators: &SharedGameSpectators,
     identity: &SocketIdentity,
+    received_at: Instant,
     draft_spectators: &SharedDraftSpectators,
     lobby_subscribers: &SharedLobbySubscribers,
     combos: &SharedComboTable,
 ) {
+    // Un-card (no CR entry): attribute the observation to the instant the
+    // socket read it, not to the moment its queued handler acquired the game.
+    let host_received_at_ms = epoch_ms_at_ingress(received_at);
     let reply = tx.for_completion(command_id);
     let kind = submission.kind();
     let is_zero_count_debug_create = submission.is_zero_count_debug_create();
@@ -20794,19 +22559,75 @@ async fn handle_full_game_submission(
     }
     let lock_start = Instant::now();
     let session = lock_session(state, &game_code).await.ok();
-    let current = match session.as_deref() {
+    let seat = match session.as_deref() {
         Some(session) => {
-            full_socket_is_current_while_state_locked(session, connections, identity, tx).await
+            current_full_seat_while_state_locked(session, connections, identity, tx).await
         }
-        None => false,
+        None => None,
     };
-    if !current {
+    let Some(seat) = seat else {
         let _ = reply.send(ServerMessage::ActionFailed {
             message: FULL_SOCKET_AUTHORITY_REJECTION.to_string(),
         });
         return;
-    }
+    };
     let session = session.expect("the authority gate proved the session exists");
+    apply_and_publish_full_submission(
+        session,
+        submission,
+        &player_token,
+        seat,
+        command_id,
+        host_received_at_ms,
+        &reply,
+        executor,
+        state,
+        db,
+        draft_state,
+        lobby,
+        tournament_hosting,
+        connections,
+        game_db,
+        game_spectators,
+        game_code,
+        kind,
+        lock_start,
+        is_zero_count_debug_create,
+        None,
+        draft_spectators,
+        lobby_subscribers,
+        combos,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_and_publish_full_submission(
+    session: tokio::sync::OwnedMutexGuard<server_core::session::GameSession>,
+    submission: GameSubmission,
+    player_token: &str,
+    seat: PlayerId,
+    command_id: Option<server_core::protocol::CommandId>,
+    host_received_at_ms: u64,
+    reply: &crate::socket_mailbox::Completion<'_>,
+    executor: &game_executor::GameExecutor,
+    state: &SharedState,
+    db: &SharedDb,
+    draft_state: &SharedDraftState,
+    lobby: &SharedLobby,
+    tournament_hosting: &SharedTournamentHosting,
+    connections: &SharedConnections,
+    game_db: &SharedGameDb,
+    game_spectators: &SharedGameSpectators,
+    game_code: String,
+    kind: &'static str,
+    lock_start: Instant,
+    is_zero_count_debug_create: bool,
+    expiry_claim_to_release: Option<(u64, u64)>,
+    draft_spectators: &SharedDraftSpectators,
+    lobby_subscribers: &SharedLobbySubscribers,
+    combos: &SharedComboTable,
+) {
     let publisher = if is_zero_count_debug_create {
         None
     } else {
@@ -20826,41 +22647,47 @@ async fn handle_full_game_submission(
                 Vec::new(),
             )
             .await
-            .with_completion(
-                identity
-                    .player_id
-                    .expect("the authority gate proved this seat"),
-                command_id,
-            ),
+            .with_completion(seat, command_id),
         )
     };
     let card_db = db.clone();
     let persistence = game_db.clone();
     let persistence_executor = executor.clone();
     let code = game_code.clone();
-    let seat = identity
-        .player_id
-        .expect("the authority gate proved this seat");
+    let player_token = player_token.to_string();
     // The owned game guard spans admission waits, AI continuations and all
     // publication. Other games can use the CPU between these work units.
-    let (session, applied) = executor
+    let (mut session, applied) = executor
         .with_session(session, move |session| {
-            let HandledAction { result, takeback } = match submission {
-                GameSubmission::Action(action) => session.handle_action_with_card_db_outcome(
+            let HandledAction {
+                result,
+                takeback,
+                action,
+            } = match submission {
+                GameSubmission::Action(action) => session.handle_action_with_card_db_outcome_at(
                     &player_token,
                     action,
                     Some(card_db.as_ref()),
+                    host_received_at_ms,
                 ),
-                GameSubmission::Interaction(submission) => session
-                    .handle_interaction_with_rejection(&player_token, submission)
-                    .map(|result| HandledAction {
-                        result,
-                        takeback: None,
-                    }),
+                GameSubmission::Interaction { submission, at_ms } => {
+                    let ingress_ms =
+                        if session.hosting() == server_core::session::HostingMode::SingleUser {
+                            at_ms.unwrap_or(host_received_at_ms)
+                        } else {
+                            host_received_at_ms
+                        };
+                    session.handle_interaction_with_rejection_at(
+                        &player_token,
+                        submission,
+                        ingress_ms,
+                    )
+                }
             }?;
             if is_zero_count_debug_create {
                 return Ok(None);
             }
+            let is_saying = matches!(&action, GameAction::SayPhrase { .. });
             let revision = session.advance_state_revision();
             let ai = session.begin_ai_run();
             let mut publisher = publisher.expect("a non-noop submission captures its routes");
@@ -20877,6 +22704,7 @@ async fn handle_full_game_submission(
                 // unit; an unrelated AI sequence cannot queue between them.
                 persist_full_session_async(&persistence_executor, &persistence, session);
                 let source = game_executor::StateUpdateSource::from_result(&result, revision)
+                    .saying(is_saying)
                     .guarded(&code)
                     .map_err(|reason| {
                         warn!(
@@ -20905,17 +22733,24 @@ async fn handle_full_game_submission(
                 takeback_after,
                 publisher,
                 ai,
+                is_saying,
             }))
         })
         .await;
     let applied = match applied {
         Ok(Some(applied)) => applied,
         Ok(None) => {
+            if let Some((payment, claim_id)) = expiry_claim_to_release {
+                session.release_say_phrase_expiry(payment, claim_id);
+            }
             let _ = reply.send(ServerMessage::ActionNoOp);
             return;
         }
 
         Err(error) => {
+            if let Some((payment, claim_id)) = expiry_claim_to_release {
+                session.release_say_phrase_expiry(payment, claim_id);
+            }
             let message = match error {
                 SessionActionError::Operational(message) => ServerMessage::ActionFailed { message },
                 error => session_action_error_message(error),
@@ -20924,12 +22759,17 @@ async fn handle_full_game_submission(
             return;
         }
     };
+    if let Some((payment, claim_id)) = expiry_claim_to_release {
+        session.release_say_phrase_expiry(payment, claim_id);
+    }
+    let expiry = claim_say_phrase_expiry(&mut session);
     let AppliedHumanSubmission {
         revision,
         unpublished,
         takeback_after,
         publisher,
         ai,
+        is_saying,
     } = applied;
     let Some(human_result) = unpublished else {
         publisher.finish(executor).await;
@@ -20939,6 +22779,22 @@ async fn handle_full_game_submission(
         broadcast_ai_failure(connections, &game_code, ai.fault).await;
         info!(game = %game_code, kind, lock_ms = lock_start.elapsed().as_millis(), ai_actions = 0, "game submission processed (lock held)");
         drop(session);
+        schedule_say_phrase_expiry(
+            expiry,
+            executor,
+            state,
+            db,
+            draft_state,
+            lobby,
+            tournament_hosting,
+            connections,
+            game_db,
+            game_spectators,
+            &game_code,
+            draft_spectators,
+            lobby_subscribers,
+            combos,
+        );
         return;
     };
     finish_full_ai_continuation(
@@ -20948,23 +22804,41 @@ async fn handle_full_game_submission(
         revision,
         publisher,
         takeback_after.into_iter().collect(),
-        &reply,
+        reply,
         executor,
         state,
         draft_state,
         lobby,
         tournament_hosting,
         connections,
+        game_spectators,
         game_db,
-        game_code,
+        game_code.clone(),
         kind,
         lock_start,
+        is_saying,
         draft_spectators,
         lobby_subscribers,
         db,
         combos,
     )
     .await;
+    schedule_say_phrase_expiry(
+        expiry,
+        executor,
+        state,
+        db,
+        draft_state,
+        lobby,
+        tournament_hosting,
+        connections,
+        game_db,
+        game_spectators,
+        &game_code,
+        draft_spectators,
+        lobby_subscribers,
+        combos,
+    );
 }
 
 /// Runs the AI continuation of a human transition whose publication waited on
@@ -20985,10 +22859,12 @@ async fn finish_full_ai_continuation(
     lobby: &SharedLobby,
     tournament_hosting: &SharedTournamentHosting,
     connections: &SharedConnections,
+    game_spectators: &SharedGameSpectators,
     game_db: &SharedGameDb,
     game_code: String,
     kind: &'static str,
     lock_start: Instant,
+    is_saying: bool,
     draft_spectators: &SharedDraftSpectators,
     lobby_subscribers: &SharedLobbySubscribers,
     db: &SharedDb,
@@ -21022,7 +22898,8 @@ async fn finish_full_ai_continuation(
                 session.state.eliminated_players.clone(),
                 session.rewind_options(),
             );
-            let source = game_executor::StateUpdateSource::from_result(&human_result, revision);
+            let source = game_executor::StateUpdateSource::from_result(&human_result, revision)
+                .saying(is_saying);
             let guarded = if has_followup {
                 source.without_decision()
             } else {
@@ -21061,12 +22938,55 @@ async fn finish_full_ai_continuation(
             combos: combos.clone(),
         },
     );
+    let mut session = session;
+    let mut settled = None;
     let prepared = match terminal {
-        Some(artifact) => {
+        Some(mut artifact) => {
+            #[cfg(test)]
+            executor.before_terminal_handoff().await;
+            let committed = commit_full_terminal(
+                game_db,
+                lobby,
+                lobby_subscribers,
+                tournament_hosting,
+                &mut session,
+                &mut artifact,
+                TableClosure::Report {
+                    score: match_score,
+                    winner: winner.flatten(),
+                },
+            )
+            .await;
+            settled = committed.settled;
             let key = artifact.key.clone();
-            match prepare_full_terminal_with_commit_status(game_db, artifact.clone()).await {
-                Ok(deliveries) => Some((key, deliveries)),
-                Err(failure) => {
+            match (committed.deliveries, committed.owner) {
+                (Ok(deliveries), _) => Some((key, deliveries)),
+                // The handoff decided a hosted table's retirement with its
+                // closure.
+                (Err(failure), CommitOwner::HostedTable) => {
+                    let (message, session) = retire_after_failed_hosted_terminal(
+                        failure,
+                        committed.retired,
+                        session,
+                        state,
+                        &draft,
+                        tournament_hosting,
+                        lobby,
+                        connections,
+                        game_spectators,
+                        &game_code,
+                        &key,
+                        TournamentHandoff::Report {
+                            match_score,
+                            winner: winner.flatten(),
+                        },
+                    )
+                    .await;
+                    let _ = reply.send(ServerMessage::ActionFailed { message });
+                    drop(session);
+                    return;
+                }
+                (Err(failure), CommitOwner::Route) => {
                     let (message, session) = retire_after_failed_terminal(
                         failure,
                         session,
@@ -21074,6 +22994,8 @@ async fn finish_full_ai_continuation(
                         &draft,
                         tournament_hosting,
                         lobby,
+                        connections,
+                        game_spectators,
                         game_db,
                         &game_code,
                         &key,
@@ -21092,13 +23014,20 @@ async fn finish_full_ai_continuation(
         }
         None => None,
     };
+    // A settled hosted match is published as settled, in place of the
+    // completion frames the game produced: one outcome in every frame.
+    let (human_result, revision, has_followup, ai_transitions) = match settled {
+        Some((settled_revision, settled)) => (settled, settled_revision, false, Vec::new()),
+        None => (human_result, revision, has_followup, ai.transitions),
+    };
     let (terminal_key, deliveries) = prepared.unzip();
     #[cfg(test)]
     executor.before_historical_publication().await;
     let code = game_code.clone();
     publisher = executor
         .run(move || {
-            let source = game_executor::StateUpdateSource::from_result(&human_result, revision);
+            let source = game_executor::StateUpdateSource::from_result(&human_result, revision)
+                .saying(is_saying);
             let source = if has_followup {
                 source.without_decision()
             } else {
@@ -21121,7 +23050,9 @@ async fn finish_full_ai_continuation(
             publisher
         })
         .await;
-    publisher = publisher.publish_ai(executor, ai.transitions).await;
+    publisher = publisher
+        .publish_ai(executor, ai_transitions, is_saying)
+        .await;
     broadcast_ai_failure(connections, &game_code, ai.fault).await;
     publisher.deliver_terminal(deliveries.unwrap_or_default());
     publisher.finish(executor).await;
@@ -21134,6 +23065,8 @@ async fn finish_full_ai_continuation(
             &draft,
             tournament_hosting,
             lobby,
+            connections,
+            game_spectators,
             &game_code,
             &expected,
             &key,
@@ -21167,7 +23100,7 @@ async fn handle_resolve_all(
     let (Some(game_code), Some(player_token), Some(requester)) = (
         identity.game_code.clone(),
         identity.player_token.clone(),
-        identity.player_id,
+        identity.attached_seat,
     ) else {
         let msg = ServerMessage::ResolveAllFailed {
             request_id,
@@ -21669,6 +23602,7 @@ async fn seat_guest_and_start(
                                 eliminated_players: Vec::new(),
                                 log_entries: Vec::new(),
                                 spell_costs: HashMap::new(),
+                                saying: false,
                                 legal_actions_by_object: HashMap::new(),
                                 // CR 117.1b: before the game, no player has
                                 // priority to activate an ability.
@@ -21814,6 +23748,7 @@ fn build_resync_state_message(
                 state: &session.state,
                 events: std::borrow::Cow::Borrowed(&[]),
                 log_entries: &[],
+                saying: false,
                 decision: decision.as_ref().map(Into::into),
             };
             source.admissible()?;
@@ -21846,22 +23781,31 @@ async fn handle_resync_state(
     permit: socket_mailbox::ResyncPermit,
     context: &ServerContext,
 ) {
+    enum View {
+        Seat,
+        Spectator,
+    }
+
     let mut permit = Some(permit);
-    let seat = identity
-        .full_seat()
-        .map(|(code, player, _)| (code, Some(player)));
+    let seat = identity.full_seat().map(|(code, _)| (code, View::Seat));
     let spectator = identity
         .spectator_game_code
         .as_deref()
-        .map(|code| (code, None));
-    for (code, player) in seat.into_iter().chain(spectator) {
+        .map(|code| (code, View::Spectator));
+    for (code, view) in seat.into_iter().chain(spectator) {
         let Ok(session) = lock_session(state, code).await else {
             continue;
         };
-        if player.is_some() && !full_seat_matches_session(&session, identity) {
-            drop(session);
-            continue;
-        }
+        let player = match view {
+            View::Seat => match full_seat_in_session(&session, identity) {
+                Some(player) => Some(player),
+                None => {
+                    drop(session);
+                    continue;
+                }
+            },
+            View::Spectator => None,
+        };
         let Some(runtime) = session.full_runtime.as_ref() else {
             drop(session);
             continue;
@@ -21900,7 +23844,7 @@ async fn handle_resync_state(
             Some(player) => {
                 let routes = connections.lock().await;
                 if binding_current
-                    && full_seat_matches_session(&session, identity)
+                    && full_seat_in_session(&session, identity) == Some(player)
                     && full_sender_matches(&routes, code, player, tx)
                 {
                     // Session, registry, and route guards all span send.
@@ -21980,6 +23924,480 @@ fn admit_client_deck_printings(message: &mut ClientMessage) {
                 },
         } => admit_validated_deck_printings(&mut deck.printings),
         _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// The epoch-millisecond instant of a server ingress observation.
+///
+/// `received_at` is monotonic; subtracting its age from the current wall clock
+/// recovers the receipt instant even after the command waited behind earlier
+/// work. No client-controlled timestamp enters this value.
+fn epoch_ms_at_ingress(received_at: Instant) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    now.saturating_sub(received_at.elapsed().as_millis() as u64)
+}
+
+/// The live timed spoken payment of a session, read under its lock:
+/// The semantic payer, payment ID and deadline for a live spoken payment:
+/// `(payer, payment id, deadline)`.
+///
+/// Un-card (no CR entry): Toy Boat's one-second gap is observed by the host
+/// that owns the clock. This read is hosting-agnostic; [`claim_say_phrase_expiry`]
+/// decides who times it.
+fn live_say_phrase_payment(session: &GameSession) -> Option<(PlayerId, u64, u64)> {
+    let payment = session.state.say_payment.as_deref()?;
+    let deadline_ms = payment.deadline_ms?;
+    let engine::types::game_state::WaitingFor::UnlessPayment { player, .. } =
+        &session.state.waiting_for
+    else {
+        return None;
+    };
+    Some((*player, payment.id, deadline_ms))
+}
+
+/// Resolves and revalidates the authorized submitter and token for `payer`
+/// under turn-control authority (e.g. Mindslaver).
+fn live_say_phrase_submitter(session: &GameSession, payer: PlayerId) -> Option<(PlayerId, String)> {
+    let submitter =
+        engine::game::turn_control::authorized_submitter_for_player(&session.state, payer);
+    let token = session.player_tokens.get(submitter.0 as usize)?;
+    if token.is_empty() {
+        return None;
+    }
+    Some((submitter, token.clone()))
+}
+
+/// The one live server-clock lapse observation of a Full session's timed
+/// spoken payment, claimed under the session lock before its task exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SayPhraseExpiryClaim {
+    pub(crate) payer: PlayerId,
+    pub(crate) payment_id: u64,
+    pub(crate) deadline_ms: u64,
+    pub(crate) claim_id: u64,
+}
+
+/// Claim the server's lapse observation for the live timed spoken payment.
+///
+/// The client may report the lapse too, but it cannot be the only timer: a
+/// reloaded or skewed payer would otherwise hold the payment open forever.
+/// The claim is taken against the payment that is live under this same lock,
+/// so a task is only ever spawned for the current payment, and at most one
+/// task owns a payment: `None` when nothing is timed or a task already owns
+/// it. A single-user sidecar is timed by its native P2P host instead
+/// (`ClientMessage::SayPhraseExpiry`), which alone can order the lapse after
+/// the sayings still crossing its WebRTC ingress.
+pub(crate) fn claim_say_phrase_expiry(session: &mut GameSession) -> Option<SayPhraseExpiryClaim> {
+    if session.hosting() == server_core::session::HostingMode::SingleUser {
+        return None;
+    }
+    let (payer, payment_id, deadline_ms) = live_say_phrase_payment(session)?;
+    let _ = live_say_phrase_submitter(session, payer)?;
+    let claim_id = session.claim_say_phrase_expiry(payment_id)?;
+    Some(SayPhraseExpiryClaim {
+        payer,
+        payment_id,
+        deadline_ms,
+        claim_id,
+    })
+}
+
+/// Whether `claim` still owns its session's live payment, and that payment's
+/// current deadline. A saying accepted while the owner slept moves the
+/// deadline; a lapse, a rekey or another payment ends the claim.
+fn owned_say_phrase_deadline(session: &GameSession, claim: &SayPhraseExpiryClaim) -> Option<u64> {
+    if session.active_say_expiry_claim
+        != Some(server_core::session::ActiveSayPhraseExpiryClaim {
+            payment_id: claim.payment_id,
+            claim_id: claim.claim_id,
+        })
+    {
+        return None;
+    }
+    match live_say_phrase_payment(session) {
+        Some((payer, payment_id, deadline_ms))
+            if payer == claim.payer && payment_id == claim.payment_id =>
+        {
+            Some(deadline_ms)
+        }
+        _ => None,
+    }
+}
+
+/// Test-only observation of each payer-ingress drain an expiry owner performs,
+/// so tests can prove a payment's lapse is attempted by exactly one owner.
+#[cfg(test)]
+pub(crate) static SAY_EXPIRY_DRAINS: std::sync::Mutex<Vec<(String, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test-only pause inside a game's payer-ingress drain: `(reached, release)`.
+/// The drain signals `reached` and waits for `release`, so a test can change
+/// the table (replace the host's socket, let an AI seat reply) at exactly the
+/// moment the expiry authority has let go of the session lock.
+#[cfg(test)]
+pub(crate) type SayExpiryDrainGate = (
+    String,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
+#[cfg(test)]
+pub(crate) static SAY_EXPIRY_DRAIN_GATES: std::sync::Mutex<Vec<SayExpiryDrainGate>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Drain the submitter's already-received frames so a timely saying still in
+/// that seat's ingress is applied before the lapse is judged. A submitter with no
+/// attached route has nothing in flight.
+async fn drain_say_phrase_submitter(
+    connections: &SharedConnections,
+    game_code: &str,
+    submitter: PlayerId,
+    payment_id: u64,
+) {
+    #[cfg(test)]
+    SAY_EXPIRY_DRAINS
+        .lock()
+        .unwrap()
+        .push((game_code.to_string(), payment_id));
+    #[cfg(test)]
+    {
+        let gate = SAY_EXPIRY_DRAIN_GATES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(code, _, _)| code == game_code)
+            .map(|(_, reached, release)| (reached.clone(), release.clone()));
+        if let Some((reached, release)) = gate {
+            reached.notify_one();
+            release.notified().await;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = payment_id;
+    let submitter_tx = {
+        let routes = connections.lock().await;
+        routes
+            .get(game_code)
+            .and_then(|seats| seats.get(&submitter))
+            .cloned()
+    };
+    if let Some(submitter_tx) = submitter_tx {
+        submitter_tx.drain_ingress().await;
+    }
+}
+
+/// Arm the claimed server-clock lapse observation for a live spoken payment.
+///
+/// The task owns its claim from before it is spawned until it retires: it
+/// checks ownership before every drain, judges and applies the lapse under one
+/// session lock, and releases only its own claim afterwards. The lapse
+/// re-enters the ordinary Full submission path under the authorized submitter's
+/// authority, so it gets the same authority gate, publication, persistence and AI
+/// continuation as any other action.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_say_phrase_expiry(
+    claim: Option<SayPhraseExpiryClaim>,
+    executor: &game_executor::GameExecutor,
+    state: &SharedState,
+    db: &SharedDb,
+    draft_state: &SharedDraftState,
+    lobby: &SharedLobby,
+    tournament_hosting: &SharedTournamentHosting,
+    connections: &SharedConnections,
+    game_db: &SharedGameDb,
+    game_spectators: &SharedGameSpectators,
+    game_code: &str,
+    draft_spectators: &SharedDraftSpectators,
+    lobby_subscribers: &SharedLobbySubscribers,
+    combos: &SharedComboTable,
+) {
+    let Some(claim) = claim else {
+        return;
+    };
+    let executor = executor.clone();
+    let state = state.clone();
+    let db = db.clone();
+    let draft_state = draft_state.clone();
+    let lobby = lobby.clone();
+    let tournament_hosting = tournament_hosting.clone();
+    let connections = connections.clone();
+    let game_db = game_db.clone();
+    let game_spectators = game_spectators.clone();
+    let game_code = game_code.to_string();
+    let draft_spectators = draft_spectators.clone();
+    let lobby_subscribers = lobby_subscribers.clone();
+    let combos = combos.clone();
+    tokio::spawn(async move {
+        let mut deadline_ms = claim.deadline_ms;
+        loop {
+            let now = epoch_ms_at_ingress(Instant::now());
+            tokio::time::sleep(Duration::from_millis(deadline_ms.saturating_sub(now) + 1)).await;
+            // Only the owner drains: a task whose claim ended retires first.
+            let mut session = match lock_session(&state, &game_code).await {
+                Ok(session) => session,
+                Err(_) => return,
+            };
+            if owned_say_phrase_deadline(&session, &claim).is_none() {
+                session.release_say_phrase_expiry(claim.payment_id, claim.claim_id);
+                return;
+            }
+            let Some((submitter, _)) = live_say_phrase_submitter(&session, claim.payer) else {
+                session.release_say_phrase_expiry(claim.payment_id, claim.claim_id);
+                return;
+            };
+            drop(session);
+            drain_say_phrase_submitter(&connections, &game_code, submitter, claim.payment_id).await;
+            let mut session = match lock_session(&state, &game_code).await {
+                Ok(session) => session,
+                Err(_) => return,
+            };
+            let Some(live_deadline) = owned_say_phrase_deadline(&session, &claim) else {
+                session.release_say_phrase_expiry(claim.payment_id, claim.claim_id);
+                return;
+            };
+            let Some((submitter, submitter_token)) =
+                live_say_phrase_submitter(&session, claim.payer)
+            else {
+                session.release_say_phrase_expiry(claim.payment_id, claim.claim_id);
+                return;
+            };
+            let received_at = Instant::now();
+            // The digital deadline is inclusive. Report expiry only after it passes.
+            if live_deadline >= epoch_ms_at_ingress(received_at) {
+                deadline_ms = live_deadline;
+                continue;
+            }
+            // Judged and applied under the same lock, still owned.
+            submit_say_phrase_lapse(
+                session,
+                &game_code,
+                submitter,
+                &submitter_token,
+                claim.payment_id,
+                Some(claim.claim_id),
+                received_at,
+                &executor,
+                &state,
+                &db,
+                &draft_state,
+                &lobby,
+                &tournament_hosting,
+                &connections,
+                &game_db,
+                &game_spectators,
+                &draft_spectators,
+                &lobby_subscribers,
+                &combos,
+            )
+            .await;
+            return;
+        }
+    });
+}
+
+/// Submit the host-observed lapse of `payment_id` for the engine-owned payer.
+///
+/// The observation is an `Expiry` report, never a saying; it is stamped with
+/// the host's own clock at `received_at` and applied under the authorized submitter's
+/// token with a detached reply, so no seat's socket or presence is involved.
+#[allow(clippy::too_many_arguments)]
+async fn submit_say_phrase_lapse(
+    session: OwnedMutexGuard<GameSession>,
+    game_code: &str,
+    submitter: PlayerId,
+    submitter_token: &str,
+    payment_id: u64,
+    claim_id: Option<u64>,
+    received_at: Instant,
+    executor: &game_executor::GameExecutor,
+    state: &SharedState,
+    db: &SharedDb,
+    draft_state: &SharedDraftState,
+    lobby: &SharedLobby,
+    tournament_hosting: &SharedTournamentHosting,
+    connections: &SharedConnections,
+    game_db: &SharedGameDb,
+    game_spectators: &SharedGameSpectators,
+    draft_spectators: &SharedDraftSpectators,
+    lobby_subscribers: &SharedLobbySubscribers,
+    combos: &SharedComboTable,
+) {
+    let (detached_tx, _) = socket_mailbox::channel();
+    let reply = detached_tx.for_completion(None);
+    let action = GameAction::SayPhrase {
+        payment: payment_id,
+        seq: 0,
+        at_ms: 0,
+        report: engine::types::un_actions::SayPhraseReport::Expiry,
+    };
+    apply_and_publish_full_submission(
+        session,
+        GameSubmission::Action(action),
+        submitter_token,
+        submitter,
+        None,
+        epoch_ms_at_ingress(received_at),
+        &reply,
+        executor,
+        state,
+        db,
+        draft_state,
+        lobby,
+        tournament_hosting,
+        connections,
+        game_db,
+        game_spectators,
+        game_code.to_string(),
+        "say_phrase_expiry",
+        Instant::now(),
+        false,
+        claim_id.map(|cid| (payment_id, cid)),
+        draft_spectators,
+        lobby_subscribers,
+        combos,
+    )
+    .await;
+}
+
+/// The native P2P host's bounded expiry authority (`ClientMessage::SayPhraseExpiry`).
+///
+/// Only the authenticated host seat of a single-user sidecar is answered. With
+/// `lapse`, the payer's ingress is drained and the lapse is judged and applied
+/// under one session lock when that payment is still live and past its
+/// deadline on this clock. The answer is the live payment afterwards.
+#[allow(clippy::too_many_arguments)]
+async fn handle_native_say_phrase_expiry(
+    request_id: u64,
+    lapse: Option<u64>,
+    identity: &SocketIdentity,
+    tx: &crate::socket_mailbox::Sender,
+    executor: &game_executor::GameExecutor,
+    state: &SharedState,
+    db: &SharedDb,
+    draft_state: &SharedDraftState,
+    lobby: &SharedLobby,
+    tournament_hosting: &SharedTournamentHosting,
+    connections: &SharedConnections,
+    game_db: &SharedGameDb,
+    game_spectators: &SharedGameSpectators,
+    draft_spectators: &SharedDraftSpectators,
+    lobby_subscribers: &SharedLobbySubscribers,
+    combos: &SharedComboTable,
+) -> ServerMessage {
+    let failed = |message: &str| ServerMessage::SayPhraseExpiryFailed {
+        request_id,
+        message: message.to_string(),
+    };
+    let game_code = match identity.game_code.as_deref() {
+        Some(game_code) if identity.is_host() => game_code,
+        Some(_) => return failed("Only the game host times spoken payments"),
+        None => return failed("Not in a game"),
+    };
+    let read = |session: &GameSession| {
+        live_say_phrase_payment(session).map(|(payer, payment, deadline_ms)| {
+            let submitter =
+                engine::game::turn_control::authorized_submitter_for_player(&session.state, payer);
+            server_core::protocol::SayPhraseExpiryTarget {
+                payer,
+                submitter,
+                payment,
+                deadline_ms,
+            }
+        })
+    };
+    let Ok(session) = lock_session(state, game_code).await else {
+        return failed("Game session is no longer available");
+    };
+    if !full_socket_is_current_while_state_locked(&session, connections, identity, tx).await {
+        return failed(FULL_SOCKET_AUTHORITY_REJECTION);
+    }
+    if session.hosting() != server_core::session::HostingMode::SingleUser {
+        return failed("Spoken payments are timed by this server, not a local host");
+    }
+    let live = live_say_phrase_payment(&session);
+    let Some(payment_id) = lapse else {
+        return ServerMessage::SayPhraseExpiry {
+            request_id,
+            target: read(&session),
+        };
+    };
+    let Some((payer, _, _)) = live.filter(|(_, live_payment, _)| *live_payment == payment_id)
+    else {
+        return ServerMessage::SayPhraseExpiry {
+            request_id,
+            target: read(&session),
+        };
+    };
+    let Some((submitter, _)) = live_say_phrase_submitter(&session, payer) else {
+        return ServerMessage::SayPhraseExpiry {
+            request_id,
+            target: read(&session),
+        };
+    };
+    drop(session);
+    // The host's own frames are already ordered ahead of this request on its
+    // socket; any other submitter's received frames are applied first.
+    if submitter != PlayerId(0) {
+        drain_say_phrase_submitter(connections, game_code, submitter, payment_id).await;
+    }
+    let Ok(session) = lock_session(state, game_code).await else {
+        return failed("Game session is no longer available");
+    };
+    if !full_socket_is_current_while_state_locked(&session, connections, identity, tx).await {
+        return failed(FULL_SOCKET_AUTHORITY_REJECTION);
+    }
+    let received_at = Instant::now();
+    let lapsed = live_say_phrase_payment(&session).is_some_and(|(live_payer, live, deadline)| {
+        live_payer == payer && live == payment_id && deadline < epoch_ms_at_ingress(received_at)
+    });
+    if lapsed {
+        let Some((submitter, submitter_token)) = live_say_phrase_submitter(&session, payer) else {
+            return ServerMessage::SayPhraseExpiry {
+                request_id,
+                target: read(&session),
+            };
+        };
+        submit_say_phrase_lapse(
+            session,
+            game_code,
+            submitter,
+            &submitter_token,
+            payment_id,
+            None,
+            received_at,
+            executor,
+            state,
+            db,
+            draft_state,
+            lobby,
+            tournament_hosting,
+            connections,
+            game_db,
+            game_spectators,
+            draft_spectators,
+            lobby_subscribers,
+            combos,
+        )
+        .await;
+    } else {
+        drop(session);
+    }
+    match lock_session(state, game_code).await {
+        Ok(session) => {
+            if !full_socket_is_current_while_state_locked(&session, connections, identity, tx).await
+            {
+                return failed(FULL_SOCKET_AUTHORITY_REJECTION);
+            }
+            ServerMessage::SayPhraseExpiry {
+                request_id,
+                target: read(&session),
+            }
+        }
+        Err(_) => failed("Game session is no longer available"),
     }
 }
 
@@ -22371,31 +24789,31 @@ async fn handle_client_message(
             // engine stall. The export is a trusted engine envelope, not a
             // PersistedSession, so reconnect tokens and server metadata never
             // leave the server.
-            let response = match (identity.game_code.as_deref(), identity.player_id) {
-                (Some(game_code), Some(PlayerId(0))) => {
+            let response = match identity.game_code.as_deref() {
+                Some(game_code) if identity.is_host() => {
                     // An absent game keeps this arm's own message, so
-                    // `lock_session`'s refusal is discarded.
-                    match lock_session(state, game_code).await.ok() {
+                    // `lock_session`'s refusal is discarded. A resident game
+                    // this socket is no longer the current host of, such as a
+                    // later one that reused the code, is not exported to it.
+                    let mut resident = lock_session(state, game_code).await.ok();
+                    if let Some(session) = &resident {
+                        if !full_socket_is_current_while_state_locked(
+                            session,
+                            connections,
+                            identity,
+                            tx,
+                        )
+                        .await
+                        {
+                            resident = None;
+                        }
+                    }
+                    match resident {
                         Some(session) if session.hosting() == HostingMode::SingleUser => {
                             context
                                 .game_executor
                                 .with_session(session, |session| {
-                                    let mut snapshot = session.state.clone();
-                                    snapshot.capture_rng_word_pos();
-                                    match serde_json::to_string(&TrustedGameStateEnvelope::capture(
-                                        snapshot,
-                                    )) {
-                                        Ok(state) => {
-                                            ServerMessage::AuthoritativeStateExport { state }
-                                        }
-                                        Err(error) => {
-                                            ServerMessage::AuthoritativeStateExportFailed {
-                                                message: format!(
-                                        "Failed to serialize authoritative game state: {error}"
-                                    ),
-                                            }
-                                        }
-                                    }
+                                    authoritative_state_export(&session.state)
                                 })
                                 .await
                                 .1
@@ -22405,19 +24823,58 @@ async fn handle_client_message(
                                 "Authoritative state export is available only from a local host"
                                     .to_string(),
                         },
-                        None => ServerMessage::AuthoritativeStateExportFailed {
-                            message: "Game session is no longer available".to_string(),
-                        },
+                        // A finished local game has left the registry, but its
+                        // host still exports how it ended.
+                        None => {
+                            let ended = state
+                                .lock()
+                                .await
+                                .ended_game_state(identity.player_token.as_deref().unwrap_or(""));
+                            match ended {
+                                Some(ended) => {
+                                    context
+                                        .game_executor
+                                        .run(move || authoritative_state_export(&ended))
+                                        .await
+                                }
+                                None => ServerMessage::AuthoritativeStateExportFailed {
+                                    message: "Game session is no longer available".to_string(),
+                                },
+                            }
+                        }
                     }
                 }
-                (Some(_), Some(_)) => ServerMessage::AuthoritativeStateExportFailed {
+                Some(_) => ServerMessage::AuthoritativeStateExportFailed {
                     message: "Only the game host can export authoritative state".to_string(),
                 },
-                _ => ServerMessage::AuthoritativeStateExportFailed {
+                None => ServerMessage::AuthoritativeStateExportFailed {
                     message: "Not in a game".to_string(),
                 },
             };
 
+            let _ = tx.send(response);
+        }
+
+        ClientMessage::SayPhraseExpiry { request_id, lapse } => {
+            let response = handle_native_say_phrase_expiry(
+                request_id,
+                lapse,
+                identity,
+                tx,
+                &context.game_executor,
+                state,
+                db,
+                draft_state,
+                lobby,
+                tournament_hosting,
+                connections,
+                game_db,
+                game_spectators,
+                draft_spectators,
+                lobby_subscribers,
+                combos,
+            )
+            .await;
             let _ = tx.send(response);
         }
 
@@ -22434,7 +24891,7 @@ async fn handle_client_message(
         }
 
         ClientMessage::Action { action } => {
-            handle_full_game_submission(
+            Box::pin(handle_full_game_submission(
                 socket.command_id(),
                 GameSubmission::Action(action),
                 &context.game_executor,
@@ -22448,10 +24905,11 @@ async fn handle_client_message(
                 game_db,
                 game_spectators,
                 identity,
+                received_at,
                 draft_spectators,
                 lobby_subscribers,
                 combos,
-            )
+            ))
             .await;
             if let Some(game_code) = identity.game_code.as_deref() {
                 ensure_contest_driver(
@@ -22473,10 +24931,10 @@ async fn handle_client_message(
             }
         }
 
-        ClientMessage::Interaction { submission } => {
-            handle_full_game_submission(
+        ClientMessage::Interaction { submission, at_ms } => {
+            Box::pin(handle_full_game_submission(
                 socket.command_id(),
-                GameSubmission::Interaction(submission),
+                GameSubmission::Interaction { submission, at_ms },
                 &context.game_executor,
                 state,
                 db,
@@ -22488,10 +24946,11 @@ async fn handle_client_message(
                 game_db,
                 game_spectators,
                 identity,
+                received_at,
                 draft_spectators,
                 lobby_subscribers,
                 combos,
-            )
+            ))
             .await;
             if let Some(game_code) = identity.game_code.as_deref() {
                 ensure_contest_driver(
@@ -22584,7 +25043,17 @@ async fn handle_client_message(
                 // already refused any request whose `game_code` differs from
                 // the attached seat's, so this game *is* the attached game
                 // wherever `full_seat()` is `Some`.
-                let session = lock_session(state, &game_code).await;
+                //
+                // The identity check above ran before this guard, so the game
+                // may have been retired while the return waited for it.
+                let session = match lock_session(state, &game_code).await {
+                    Ok(session)
+                        if !session_holds_active_key(state, game_db, &session, &full_key).await =>
+                    {
+                        Err("Reconnect session identity is no longer current".to_string())
+                    }
+                    session => session,
+                };
                 let authority_ok = match session.as_deref() {
                     _ if identity.full_seat().is_none() => true,
                     Ok(session) => {
@@ -22745,7 +25214,7 @@ async fn handle_client_message(
                     info!(game = %game_code, player = ?player, "reconnect succeeded");
                     identity.set_session(game_code.clone(), player, player_token);
 
-                    let reconnect_senders = {
+                    let reconnect_senders = if may_announce_return(&lease, player) {
                         let conns = connections.lock().await;
                         conns
                             .get(&game_code)
@@ -22754,6 +25223,8 @@ async fn handle_client_message(
                             .filter(|(pid, _)| **pid != player)
                             .map(|(_, sender)| sender.clone())
                             .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
                     };
                     let reconnect_msg = ServerMessage::OpponentReconnected {
                         full_key: Some(full_key.clone()),
@@ -23810,7 +26281,7 @@ async fn handle_client_message(
         }
 
         ClientMessage::Concede => {
-            handle_full_concession(
+            Box::pin(handle_full_concession(
                 ConcessionScope::Game,
                 context,
                 state,
@@ -23826,7 +26297,7 @@ async fn handle_client_message(
                 lobby_subscribers,
                 db,
                 combos,
-            )
+            ))
             .await;
         }
 
@@ -23835,8 +26306,11 @@ async fn handle_client_message(
             // of the match, whatever the match type, recorded by the draft as
             // an abandon is: no draft game reaches the engine's match
             // concession. Every other game keeps the concession below.
+            //
+            // The seat at attachment is the player's: a draft match game starts
+            // when it is created, so its seats are never edited.
             if let (Some(game_code), Some(player)) =
-                (identity.game_code.clone(), identity.player_id)
+                (identity.game_code.clone(), identity.attached_seat)
             {
                 let draft_settlement = DraftSettlement::over(
                     draft_state,
@@ -23885,7 +26359,7 @@ async fn handle_client_message(
                     return;
                 }
             }
-            handle_full_concession(
+            Box::pin(handle_full_concession(
                 ConcessionScope::Match,
                 context,
                 state,
@@ -23901,7 +26375,7 @@ async fn handle_client_message(
                 lobby_subscribers,
                 db,
                 combos,
-            )
+            ))
             .await;
         }
 
@@ -23911,31 +26385,28 @@ async fn handle_client_message(
         // directly; they only call into `GameSession` methods that own the
         // takeback/rollback invariants.
         ClientMessage::RequestTakeback(target) => {
-            let (game_code, player_id) = match (&identity.game_code, identity.player_id) {
-                (Some(c), Some(p)) => (c.clone(), p),
-                _ => {
-                    let msg = ServerMessage::error("Not in a game".to_string());
-                    let _ = socket.enqueue_reply(msg);
-                    return;
-                }
+            let Some((game_code, _)) = identity.full_seat() else {
+                let msg = ServerMessage::error("Not in a game".to_string());
+                let _ = socket.enqueue_reply(msg);
+                return;
             };
+            let game_code = game_code.to_string();
 
             // The authority gate dominates the lookup beneath it, so an absent
             // game is answered by the gate — base's answer at this crossing.
             let session = lock_session(state, &game_code).await.ok();
-            let current = match session.as_deref() {
+            let seat = match session.as_deref() {
                 Some(session) => {
-                    full_socket_is_current_while_state_locked(session, connections, identity, tx)
-                        .await
+                    current_full_seat_while_state_locked(session, connections, identity, tx).await
                 }
-                None => false,
+                None => None,
             };
-            if !current {
+            let Some(player_id) = seat else {
                 drop(session);
                 let msg = ServerMessage::error(FULL_SOCKET_AUTHORITY_REJECTION.to_string());
                 let _ = socket.enqueue_reply(msg);
                 return;
-            }
+            };
             let guard = session.expect("the gate above proved the session is present");
             let persistence = game_db.clone();
             let persistence_executor = context.game_executor.clone();
@@ -23964,7 +26435,7 @@ async fn handle_client_message(
             } else {
                 (guard, Vec::new(), None)
             };
-            let (guard, (rewind_targets, eliminated, full_key)) = context
+            let (mut guard, (rewind_targets, eliminated, full_key)) = context
                 .game_executor
                 .with_session(guard, move |session| {
                     // Capture live affordances after every AI continuation, under the same
@@ -24054,35 +26525,53 @@ async fn handle_client_message(
                     }
                 }
             }
+            // A vote's resolution can leave a timed spoken payment live again:
+            // a rollback rekeys it, and a declined or cancelled vote leaves the
+            // payment whose expiry the pending vote refused. Re-arm the server's
+            // lapse observation so the payer need not act for it to lapse.
+            let expiry = claim_say_phrase_expiry(&mut guard);
             drop(guard);
+            schedule_say_phrase_expiry(
+                expiry,
+                &context.game_executor,
+                state,
+                db,
+                draft_state,
+                lobby,
+                tournament_hosting,
+                connections,
+                game_db,
+                game_spectators,
+                &game_code,
+                draft_spectators,
+                lobby_subscribers,
+                combos,
+            );
         }
 
         ClientMessage::RespondTakeback { approve } => {
-            let (game_code, player_id) = match (&identity.game_code, identity.player_id) {
-                (Some(c), Some(p)) => (c.clone(), p),
-                _ => {
-                    let msg = ServerMessage::error("Not in a game".to_string());
-                    let _ = socket.enqueue_reply(msg);
-                    return;
-                }
+            let Some((game_code, _)) = identity.full_seat() else {
+                let msg = ServerMessage::error("Not in a game".to_string());
+                let _ = socket.enqueue_reply(msg);
+                return;
             };
+            let game_code = game_code.to_string();
 
             // The authority gate dominates the lookup beneath it, so an absent
             // game is answered by the gate — base's answer at this crossing.
             let session = lock_session(state, &game_code).await.ok();
-            let current = match session.as_deref() {
+            let seat = match session.as_deref() {
                 Some(session) => {
-                    full_socket_is_current_while_state_locked(session, connections, identity, tx)
-                        .await
+                    current_full_seat_while_state_locked(session, connections, identity, tx).await
                 }
-                None => false,
+                None => None,
             };
-            if !current {
+            let Some(player_id) = seat else {
                 drop(session);
                 let msg = ServerMessage::error(FULL_SOCKET_AUTHORITY_REJECTION.to_string());
                 let _ = socket.enqueue_reply(msg);
                 return;
-            }
+            };
             let guard = session.expect("the gate above proved the session is present");
             let persistence = game_db.clone();
             let persistence_executor = context.game_executor.clone();
@@ -24110,7 +26599,7 @@ async fn handle_client_message(
             } else {
                 (guard, Vec::new(), None)
             };
-            let (guard, (rewind_targets, eliminated, full_key)) = context
+            let (mut guard, (rewind_targets, eliminated, full_key)) = context
                 .game_executor
                 .with_session(guard, move |session| {
                     if approved {
@@ -24183,37 +26672,55 @@ async fn handle_client_message(
                     }
                 }
             }
+            // A vote's resolution can leave a timed spoken payment live again:
+            // a rollback rekeys it, and a declined or cancelled vote leaves the
+            // payment whose expiry the pending vote refused. Re-arm the server's
+            // lapse observation so the payer need not act for it to lapse.
+            let expiry = claim_say_phrase_expiry(&mut guard);
             drop(guard);
+            schedule_say_phrase_expiry(
+                expiry,
+                &context.game_executor,
+                state,
+                db,
+                draft_state,
+                lobby,
+                tournament_hosting,
+                connections,
+                game_db,
+                game_spectators,
+                &game_code,
+                draft_spectators,
+                lobby_subscribers,
+                combos,
+            );
         }
 
         ClientMessage::CancelTakeback => {
-            let (game_code, player_id) = match (&identity.game_code, identity.player_id) {
-                (Some(c), Some(p)) => (c.clone(), p),
-                _ => {
-                    let msg = ServerMessage::error("Not in a game".to_string());
-                    let _ = socket.enqueue_reply(msg);
-                    return;
-                }
+            let Some((game_code, _)) = identity.full_seat() else {
+                let msg = ServerMessage::error("Not in a game".to_string());
+                let _ = socket.enqueue_reply(msg);
+                return;
             };
+            let game_code = game_code.to_string();
 
             // The authority gate dominates the lookup beneath it, so an absent
             // game is answered by the gate — base's answer at this crossing.
             let session = lock_session(state, &game_code).await.ok();
-            let current = match session.as_deref() {
+            let seat = match session.as_deref() {
                 Some(session) => {
-                    full_socket_is_current_while_state_locked(session, connections, identity, tx)
-                        .await
+                    current_full_seat_while_state_locked(session, connections, identity, tx).await
                 }
-                None => false,
+                None => None,
             };
-            if !current {
+            let Some(player_id) = seat else {
                 drop(session);
                 let msg = ServerMessage::error(FULL_SOCKET_AUTHORITY_REJECTION.to_string());
                 let _ = socket.enqueue_reply(msg);
                 return;
-            }
+            };
             let guard = session.expect("the gate above proved the session is present");
-            let (guard, result) = context
+            let (mut guard, result) = context
                 .game_executor
                 .with_session(guard, move |session| session.cancel_takeback(player_id))
                 .await;
@@ -24245,7 +26752,28 @@ async fn handle_client_message(
                     }
                 }
             }
+            // A vote's resolution can leave a timed spoken payment live again:
+            // a rollback rekeys it, and a declined or cancelled vote leaves the
+            // payment whose expiry the pending vote refused. Re-arm the server's
+            // lapse observation so the payer need not act for it to lapse.
+            let expiry = claim_say_phrase_expiry(&mut guard);
             drop(guard);
+            schedule_say_phrase_expiry(
+                expiry,
+                &context.game_executor,
+                state,
+                db,
+                draft_state,
+                lobby,
+                tournament_hosting,
+                connections,
+                game_db,
+                game_spectators,
+                &game_code,
+                draft_spectators,
+                lobby_subscribers,
+                combos,
+            );
         }
 
         ClientMessage::SpectatorJoin { game_code } => {
@@ -24311,42 +26839,37 @@ async fn handle_client_message(
                 return;
             }
 
-            let game_code = match &identity.game_code {
-                Some(c) => c.clone(),
-                None => return,
-            };
-            let player_id = match identity.player_id {
-                Some(p) => p,
-                None => return,
-            };
-
-            debug!(game = %game_code, player = ?player_id, emote = %emote, "emote");
-            let msg = ServerMessage::Emote {
-                from_player: player_id,
-                emote,
+            let Some((game_code, _)) = identity.full_seat() else {
+                return;
             };
 
             // Linearize the emote against replacement attachment while state
             // remains held, then fan out only after both locks are released.
-            let recipients = {
+            let (player_id, recipients) = {
                 // An absent game answers nothing here, as at base: the gate
                 // returns without a message.
-                let Ok(session) = lock_session(state, &game_code).await else {
+                let Ok(session) = lock_session(state, game_code).await else {
                     return;
                 };
-                if !full_socket_is_current_while_state_locked(&session, connections, identity, tx)
-                    .await
-                {
+                let Some(player_id) =
+                    current_full_seat_while_state_locked(&session, connections, identity, tx).await
+                else {
                     return;
-                }
+                };
                 let conns = connections.lock().await;
-                conns
-                    .get(&game_code)
+                let recipients = conns
+                    .get(game_code)
                     .into_iter()
                     .flat_map(|players| players.iter())
                     .filter(|(pid, _)| **pid != player_id)
                     .map(|(_, sender)| sender.clone())
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (player_id, recipients)
+            };
+            debug!(game = %game_code, player = ?player_id, emote = %emote, "emote");
+            let msg = ServerMessage::Emote {
+                from_player: player_id,
+                emote,
             };
             for sender in recipients {
                 let _ = sender.send(msg.clone());
@@ -24377,6 +26900,7 @@ async fn handle_client_message(
 
             let (
                 publication_lease,
+                tokens_before,
                 slot_info,
                 kicked_players,
                 started,
@@ -24426,6 +26950,7 @@ async fn handle_client_message(
                 let ai_deck_manifest = context.ai_deck_manifest.clone();
                 let persistence = game_db.clone();
                 let persistence_executor = context.game_executor.clone();
+                let tokens_before = session.player_tokens.clone();
                 let (session, result) = context
                     .game_executor
                     .with_session(session, move |session| {
@@ -24539,9 +27064,18 @@ async fn handle_client_message(
                         return;
                     }
                 };
-                state.lock().await.unindex_tokens(&invalidated_tokens);
+                {
+                    let mut registry = state.lock().await;
+                    registry.unindex_tokens(&invalidated_tokens);
+                    // Under the lease that made the edit, so no return or
+                    // departure can meet a grace record at its old seat.
+                    registry.reconnect.reseat_game(&game_code, |seat| {
+                        seat_after_edit(&tokens_before, &session, seat)
+                    });
+                }
                 (
                     session,
+                    tokens_before,
                     slot_info,
                     kicked_players,
                     started,
@@ -24560,6 +27094,32 @@ async fn handle_client_message(
                             let _ = sender.send(ServerMessage::error(
                                 "You were removed from the room by the host.".to_string(),
                             ));
+                        }
+                    }
+
+                    // The kicked seats above use the numbers from before the
+                    // edit; from here on the routes use the new ones.
+                    let moved = reseat_full_senders(players, &tokens_before, &publication_lease);
+                    // A shared server's client saves its seat to reconnect with.
+                    // The desktop host's bridge instead adds a client at every
+                    // seat it hears named and keeps the old one, so a single-user
+                    // server leaves the new seat to the game's start.
+                    if publication_lease.hosting() == HostingMode::Shared {
+                        let full_key = publication_lease
+                            .full_runtime
+                            .as_ref()
+                            .map(|runtime| runtime.key.clone());
+                        for seat in moved {
+                            if let Some(sender) = players.get(&seat) {
+                                let _ = sender.send(ServerMessage::SessionAttached {
+                                    game_code: game_code.clone(),
+                                    player_id: seat,
+                                    player_token: publication_lease.player_tokens
+                                        [usize::from(seat.0)]
+                                    .clone(),
+                                    full_key: full_key.clone(),
+                                });
+                            }
                         }
                     }
 
@@ -25465,12 +28025,43 @@ async fn handle_client_message(
             )
             .await;
             if let Some((claim, seat)) = hosted_seat_claim {
+                let seat = match (mode, context.hosted_match_spawning, seat, claim.pairing_id) {
+                    // A claimant with no table may be the entrant a reclaimed
+                    // pairing was waiting for: host their own pairing, if the
+                    // event's reopen allowance admits it, and seat them.
+                    // Otherwise the claim is refused, changes nothing, and may
+                    // be repeated. The spawn waits for one already under way,
+                    // so an opponent claiming at the same moment finds the
+                    // same new table.
+                    (ServerMode::Full, true, None, Some(pairing_id)) => {
+                        maybe_spawn_tournament_matches(
+                            &claim.code,
+                            TournamentSpawnSource::Claim(pairing_id),
+                            lobby,
+                            lobby_subscribers,
+                            state,
+                            db,
+                            combos,
+                            tournament_hosting,
+                            &context.game_executor,
+                            game_db,
+                            context.limits.max_games,
+                        )
+                        .await;
+                        tournament_hosting.lock().await.seat_for(
+                            &claim.code,
+                            pairing_id,
+                            &claim.player_key,
+                        )
+                    }
+                    (_, _, seat, _) => seat,
+                };
                 answer_hosted_seat_claim(state, game_db, tx, claim, seat).await;
             }
             // Hosting follows a broker-authorized, committed change on a node
-            // that can run the resulting game and accept its actions — and only
-            // when hosted spawning is enabled (fenced off until 2c seat
-            // delivery; see `ServerContext::hosted_match_spawning`).
+            // that can run the resulting game and accept its actions, and only
+            // when hosted spawning is enabled (see
+            // `ServerContext::hosted_match_spawning`).
             if let (ServerMode::Full, true, Some(code)) =
                 (mode, context.hosted_match_spawning, tournament_to_host)
             {
@@ -25478,6 +28069,7 @@ async fn handle_client_message(
                     &code,
                     TournamentSpawnSource::AcceptedAction,
                     lobby,
+                    lobby_subscribers,
                     state,
                     db,
                     combos,
@@ -25493,6 +28085,76 @@ async fn handle_client_message(
 }
 
 #[cfg(test)]
+mod authoritative_state_export_tests {
+    use super::*;
+    use engine::game::scenario::{GameScenario, P0};
+    use engine::types::format::FormatConfig;
+    use engine::types::game_state::{PersistedGameState, WaitingFor};
+    use engine::types::js_safe_json::javascript_round_trip;
+    use engine::types::mana::{ManaColor, ManaCost, ManaCostShard};
+    use engine::types::phase::Phase;
+
+    /// The game is paused at the CR 903.9b choice for Isamaru, whose candidate
+    /// has a reserved index above 2^53, and has a seed above 2^53.
+    #[test]
+    fn an_export_survives_javascript_and_a_server_row_stays_plain() {
+        const SEED: u64 = 0xDEAD_BEEF_CAFE_F00D;
+        let mut scenario = GameScenario::new_with_format(FormatConfig::commander(), 2, SEED);
+        scenario.at_phase(Phase::PreCombatMain);
+        let isamaru = scenario
+            .add_creature(P0, "Isamaru, Hound of Konda", 2, 2)
+            .as_legendary()
+            .commander()
+            .id();
+        let unsummon = scenario
+            .add_spell_to_hand_from_oracle(
+                P0,
+                "Unsummon",
+                true,
+                "Return target creature to its owner's hand.",
+            )
+            .with_mana_cost(ManaCost::Cost {
+                shards: vec![ManaCostShard::Blue],
+                generic: 0,
+            })
+            .id();
+        scenario.add_basic_land(P0, ManaColor::Blue);
+        let mut runner = scenario.build();
+        runner.cast(unsummon).target_object(isamaru).resolve();
+        let state = runner.state();
+        assert!(matches!(
+            state.waiting_for,
+            WaitingFor::ReplacementChoice { .. }
+        ));
+        let candidates = |state: &GameState| {
+            let pending = state.pending_replacement.as_ref();
+            pending
+                .expect("a replacement is pending")
+                .candidates
+                .clone()
+        };
+
+        let ServerMessage::AuthoritativeStateExport { state: export } =
+            authoritative_state_export(state)
+        else {
+            panic!("the state exports");
+        };
+        assert!(export.contains("$u64"));
+        let restored = serde_json::from_str::<PersistedGameState>(&javascript_round_trip(&export))
+            .expect("the export decodes")
+            .into_game_state()
+            .expect("the export restores");
+        assert_eq!(restored.rng_seed, SEED);
+        assert_eq!(candidates(&restored), candidates(state));
+
+        let row = serde_json::to_string(&PersistedGameState::capture(state.clone()))
+            .expect("the server row serializes");
+        assert!(row.contains(&SEED.to_string()));
+        assert!(!row.contains("$u64"));
+    }
+}
+
+#[cfg(test)]
 mod state_transport_derived_tests {
     use super::*;
     use engine::types::ability::SearchSelectionConstraint;
@@ -25502,6 +28164,184 @@ mod state_transport_derived_tests {
     };
     use engine::types::identifiers::ObjectId;
     use engine::types::phase::Phase;
+
+    /// A running Archenemy game: P0 against the heroes P1 and P2, who hold Shivan Dragon and
+    /// Serra Angel. It is P1's main phase, and P1 also holds `land`.
+    struct ArchenemyTable {
+        session: Arc<Mutex<GameSession>>,
+        key: server_core::FullSessionKey,
+        tokens: Vec<String>,
+        land: ObjectId,
+    }
+
+    async fn archenemy_table() -> ArchenemyTable {
+        use engine::game::{scenario::GameScenario, scenario_db::GameScenarioDbExt};
+        use engine::types::{format::FormatConfig, zones::Zone};
+
+        let db = CardDatabase::from_integration_fixture().unwrap();
+        let format = FormatConfig::archenemy();
+        let mut manager = SessionManager::new();
+        let (code, host) = manager
+            .create_game_n_players(
+                Default::default(),
+                None,
+                "Host".into(),
+                None,
+                3,
+                Default::default(),
+                Some(format.clone()),
+            )
+            .unwrap();
+        let handle = manager.session(&code).unwrap();
+        let mut tokens = vec![host];
+        let mut scenario = GameScenario::new_with_format(format, 3, 42);
+        scenario.at_phase(Phase::PreCombatMain);
+        scenario.add_real_card(PlayerId(1), "Shivan Dragon", Zone::Hand, &db);
+        scenario.add_real_card(PlayerId(2), "Serra Angel", Zone::Hand, &db);
+        let land = scenario.add_real_card(PlayerId(1), "Forest", Zone::Hand, &db);
+        let mut runner = scenario.build();
+        let state = runner.state_mut();
+        state.active_player = PlayerId(1);
+        state.priority_player = PlayerId(1);
+        state.waiting_for = WaitingFor::Priority {
+            player: PlayerId(1),
+        };
+        {
+            let mut session = handle.lock().await;
+            for seat in 1..3 {
+                tokens.push(
+                    session
+                        .join_with_reservation(
+                            Default::default(),
+                            None,
+                            format!("Seat {seat}"),
+                            None,
+                        )
+                        .unwrap()
+                        .0,
+                );
+            }
+            session.state = runner.state().clone();
+        }
+        ArchenemyTable {
+            session: handle,
+            key: server_core::FullSessionKey {
+                game_code: code,
+                generation: 1,
+            },
+            tokens,
+            land,
+        }
+    }
+
+    /// The names of `cards` in what a spectator is sent on joining now, and in the update that
+    /// carries the `events` and `log` of the last action.
+    fn names_sent_to_a_spectator(
+        session: &GameSession,
+        key: &server_core::FullSessionKey,
+        events: &[GameEvent],
+        log: &[GameLogEntry],
+        cards: &[&str],
+    ) -> Vec<String> {
+        assert!(!log.is_empty(), "reach: the action has log entries");
+        let joined = build_spectator_game_started_message(session).unwrap();
+        let update = build_spectator_state_update_message(
+            key,
+            &session.state,
+            events,
+            log,
+            session.state_revision,
+        )
+        .unwrap();
+        [("GameStarted", joined), ("StateUpdate", update)]
+            .into_iter()
+            .flat_map(|(frame, message)| {
+                let json = serde_json::to_string(&message).unwrap();
+                cards
+                    .iter()
+                    .filter(move |card| json.contains(**card))
+                    .map(move |card| format!("{frame} names {card}"))
+            })
+            .collect()
+    }
+
+    /// What `player` is sent on reconnecting now.
+    fn game_started_json(session: &GameSession, player: PlayerId) -> String {
+        serde_json::to_string(&build_game_started_message(
+            session,
+            &DecisionSnapshot::from_state(&session.state),
+            player,
+            None,
+            vec![],
+        ))
+        .unwrap()
+    }
+
+    /// CR 808.5: teammates may review each other's hands. A spectator is on no team, so
+    /// CR 402.3 keeps every hand from them.
+    #[tokio::test]
+    async fn an_archenemy_spectator_is_sent_no_heros_hand() {
+        let table = archenemy_table().await;
+        let mut session = table.session.lock().await;
+        let card_id = session.state.objects[&table.land].card_id;
+        let result = session
+            .handle_action(
+                &table.tokens[1],
+                GameAction::PlayLand {
+                    object_id: table.land,
+                    card_id,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.state.objects[&table.land].zone,
+            engine::types::zones::Zone::Battlefield,
+            "reach: the hero played a land"
+        );
+        assert!(game_started_json(&session, PlayerId(2)).contains("Shivan Dragon"));
+        assert!(game_started_json(&session, PlayerId(1)).contains("Serra Angel"));
+
+        let leaks = names_sent_to_a_spectator(
+            &session,
+            &table.key,
+            &result.1,
+            &result.3,
+            &["Shivan Dragon", "Serra Angel"],
+        );
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    /// CR 800.4a: a hero who concedes takes their hand out of the game. The spectator does not
+    /// get to read it on the way, neither in the state nor in the events or the log.
+    #[tokio::test]
+    async fn an_archenemy_spectator_is_not_sent_the_hand_of_a_hero_who_concedes() {
+        let table = archenemy_table().await;
+        let mut session = table.session.lock().await;
+        let result = session
+            .handle_action(
+                &table.tokens[2],
+                GameAction::Concede {
+                    player_id: PlayerId(2),
+                },
+            )
+            .unwrap();
+        assert_eq!(session.state.eliminated_players, [PlayerId(2)]);
+        assert!(
+            !matches!(session.state.waiting_for, WaitingFor::GameOver { .. }),
+            "reach: the other hero plays on"
+        );
+        assert!(
+            serde_json::to_string(&result.1)
+                .unwrap()
+                .contains("Serra Angel"),
+            "reach: the engine's own events name the card that left"
+        );
+        assert!(game_started_json(&session, PlayerId(1)).contains("Serra Angel"));
+
+        let leaks =
+            names_sent_to_a_spectator(&session, &table.key, &result.1, &result.3, &["Serra Angel"]);
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
 
     #[tokio::test]
     async fn parked_fizzle_is_private_until_delivery_on_every_shared_turn_frame() {
@@ -26245,6 +29085,7 @@ mod state_transport_derived_tests {
                     category: LogCategory::Game,
                     segments: vec![LogSegment::Text(format!("entry {seq}"))],
                     presentation: Default::default(),
+                    token_image_ref: None,
                 })
                 .collect();
             let tail = &logs[logs.len().saturating_sub(MAX_RESOLVE_ALL_LOG_ENTRIES)..];
@@ -26287,6 +29128,7 @@ mod state_transport_derived_tests {
                     category: LogCategory::Game,
                     segments: vec![LogSegment::Text(format!("batch {seq}"))],
                     presentation: Default::default(),
+                    token_image_ref: None,
                 })
                 .collect();
             let ai_logs: Vec<_> = (0..2)
@@ -26298,6 +29140,7 @@ mod state_transport_derived_tests {
                     category: LogCategory::Game,
                     segments: vec![LogSegment::Text(format!("ai {seq}"))],
                     presentation: Default::default(),
+                    token_image_ref: None,
                 })
                 .collect();
             let ai_results = vec![(
@@ -26416,7 +29259,7 @@ mod state_transport_derived_tests {
             let identity = SocketIdentity {
                 heartbeat_host: None,
                 game_code: Some(game_code.clone()),
-                player_id: Some(PlayerId(0)),
+                attached_seat: Some(PlayerId(0)),
                 player_token: Some(player_token),
                 lobby_subscribed: false,
                 session_span: None,
@@ -26523,7 +29366,7 @@ mod state_transport_derived_tests {
             let identity = SocketIdentity {
                 heartbeat_host: None,
                 game_code: Some(game_code),
-                player_id: Some(PlayerId(0)),
+                attached_seat: Some(PlayerId(0)),
                 player_token: Some(player_token),
                 lobby_subscribed: false,
                 session_span: None,
@@ -26718,7 +29561,7 @@ mod interaction_preview_route_tests {
         SocketIdentity {
             heartbeat_host: None,
             game_code: None,
-            player_id: None,
+            attached_seat: None,
             player_token: None,
             lobby_subscribed: false,
             session_span: None,
@@ -27076,6 +29919,7 @@ mod interaction_preview_route_tests {
                 interaction_id: request.interaction_id.clone(),
                 response: request.response.clone(),
             },
+            at_ms: None,
         };
 
         assert!(reject_if_disabled(&preview, ServerMode::Full).is_none());
@@ -27126,7 +29970,7 @@ mod full_socket_authority_tests {
         SocketIdentity {
             heartbeat_host: None,
             game_code: None,
-            player_id: None,
+            attached_seat: None,
             player_token: None,
             lobby_subscribed: false,
             session_span: None,
@@ -27255,6 +30099,203 @@ mod full_socket_authority_tests {
             rx.recv().await.unwrap(),
             ServerMessage::StateUpdate { .. }
         ));
+    }
+
+    /// A guest who attached at seat 2 of three, after the host removed seat 1:
+    /// the session and the route map have the guest at 1, while the socket's
+    /// identity still says 2.
+    struct RenumberedGuest {
+        state: SharedState,
+        connections: SharedConnections,
+        identity: SocketIdentity,
+        tx: socket_mailbox::Sender,
+        rx: socket_mailbox::Receiver,
+        code: String,
+        host_token: String,
+        guest_token: String,
+    }
+
+    async fn renumbered_guest() -> RenumberedGuest {
+        struct NoDecks;
+
+        impl DeckResolver for NoDecks {
+            fn resolve(
+                &self,
+                _choice: &DeckChoice,
+            ) -> Result<engine::game::deck_loading::PlayerDeckList, String> {
+                Err("removing an open seat resolves no deck".to_string())
+            }
+        }
+
+        let mut manager = SessionManager::new();
+        let (code, host_token) = manager
+            .create_game_n_players(
+                PlayerDeckPayload::default(),
+                None,
+                "host".to_string(),
+                None,
+                3,
+                Default::default(),
+                Some(engine::types::format::FormatConfig::free_for_all()),
+            )
+            .expect("a room of three");
+        let state: SharedState = Arc::new(Mutex::new(manager));
+        let connections: SharedConnections = Arc::new(Mutex::new(HashMap::new()));
+        let guest_token = "guest-token".to_string();
+        {
+            let mut session = lock_session(&state, &code).await.unwrap();
+            session.player_tokens[2] = guest_token.clone();
+            session.connected[2] = true;
+            session.full_runtime = Some(FullRuntime {
+                key: server_core::FullSessionKey {
+                    game_code: code.clone(),
+                    generation: 1,
+                },
+                activation_epoch: None,
+            });
+        }
+        let (tx, rx) = socket_mailbox::channel();
+        let mut identity = empty_identity();
+        let attached = attach_full_seat(
+            &state,
+            &connections,
+            &mut identity,
+            code.clone(),
+            guest_token.clone(),
+            &tx,
+        )
+        .await;
+        assert_eq!(attached, Ok(PlayerId(2)));
+
+        {
+            let mut session = lock_session(&state, &code).await.unwrap();
+            let mut seats = session.seat_state();
+            let delta = seat_reducer::apply(
+                &mut seats,
+                seat_reducer::types::SeatMutation::Remove { seat_index: 1 },
+                &ReducerCtx {
+                    platform: phase_ai::config::Platform::Native,
+                    deck_resolver: &NoDecks,
+                },
+            )
+            .expect("an open seat can be removed");
+            session.apply_seat_delta(
+                seats,
+                &delta,
+                &CardDatabase::default(),
+                &ComboTable::default(),
+            );
+            assert_eq!(session.player_for_token(&guest_token), Some(PlayerId(1)));
+            let mut routes = connections.lock().await;
+            let players = routes.get_mut(&code).expect("the guest is routed");
+            let route = players.remove(&PlayerId(2)).expect("the guest's route");
+            players.insert(PlayerId(1), route);
+        }
+        RenumberedGuest {
+            state,
+            connections,
+            identity,
+            tx,
+            rx,
+            code,
+            host_token,
+            guest_token,
+        }
+    }
+
+    #[tokio::test]
+    async fn resync_answers_a_renumbered_guest_with_their_own_view() {
+        let RenumberedGuest {
+            state,
+            connections,
+            identity,
+            tx,
+            mut rx,
+            code,
+            guest_token,
+            ..
+        } = renumbered_guest().await;
+        let spectators = Arc::new(Mutex::new(HashMap::new()));
+        let context = ServerContext::default();
+        handle_resync_state(
+            &state,
+            &connections,
+            &spectators,
+            &identity,
+            &tx,
+            tx.try_admit_resync().unwrap(),
+            &context,
+        )
+        .await;
+        match rx.try_recv().expect("a resync is always answered") {
+            ServerMessage::StateUpdate { state, .. } => {
+                assert_eq!(state.viewer_projection, Some(PlayerId(1)));
+            }
+            other => panic!("the guest still owns its route: {other:?}"),
+        }
+
+        let (unrouted_tx, mut unrouted_rx) = socket_mailbox::channel();
+        let mut unrouted = empty_identity();
+        unrouted.set_session(code, PlayerId(1), guest_token);
+        handle_resync_state(
+            &state,
+            &connections,
+            &spectators,
+            &unrouted,
+            &unrouted_tx,
+            unrouted_tx.try_admit_resync().unwrap(),
+            &context,
+        )
+        .await;
+        assert!(
+            matches!(unrouted_rx.try_recv(), Ok(ServerMessage::Error { .. })),
+            "a valid token without the seat's route reads nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renumbered_guest_may_reconnect_its_own_seat_only() {
+        let guest = renumbered_guest().await;
+        assert_eq!(
+            full_socket_authority_rejection(
+                &reconnect(&guest.code, &guest.guest_token),
+                &guest.state,
+                &guest.connections,
+                &guest.identity,
+                &guest.tx,
+            )
+            .await,
+            None,
+            "the guest renews the seat it was moved to"
+        );
+        assert_eq!(
+            full_socket_authority_rejection(
+                &reconnect(&guest.code, &guest.host_token),
+                &guest.state,
+                &guest.connections,
+                &guest.identity,
+                &guest.tx,
+            )
+            .await,
+            Some(FULL_SOCKET_AUTHORITY_REJECTION),
+            "the host's seat is not the guest's to take"
+        );
+
+        let (unrouted_tx, _unrouted_rx) = socket_mailbox::channel();
+        let mut unrouted = empty_identity();
+        unrouted.set_session(guest.code.clone(), PlayerId(1), guest.guest_token.clone());
+        assert_eq!(
+            full_socket_authority_rejection(
+                &reconnect(&guest.code, &guest.guest_token),
+                &guest.state,
+                &guest.connections,
+                &unrouted,
+                &unrouted_tx,
+            )
+            .await,
+            Some(FULL_SOCKET_AUTHORITY_REJECTION),
+            "a socket another one replaced cannot renew the seat"
+        );
     }
 
     #[tokio::test]
@@ -27667,7 +30708,9 @@ mod full_socket_authority_tests {
             activation_epoch: persisted.activation_epoch,
         });
         let mut restored_manager = SessionManager::new();
-        restored_manager.restore_session(restored);
+        restored_manager
+            .restore_session(restored)
+            .expect("install restored Full session");
         let state: SharedState = Arc::new(Mutex::new(restored_manager));
         let connections: SharedConnections = Arc::new(Mutex::new(HashMap::new()));
         let (tx, _rx) = crate::socket_mailbox::channel();
@@ -27840,7 +30883,7 @@ mod draft_socket_authority_tests {
         SocketIdentity {
             heartbeat_host: None,
             game_code: None,
-            player_id: None,
+            attached_seat: None,
             player_token: None,
             lobby_subscribed: false,
             session_span: None,
@@ -29672,6 +32715,150 @@ mod live_spectator_tests {
         }
     }
 
+    #[test]
+    fn spectator_state_update_shares_identity_safe_phasing_log_with_all_seats() {
+        use engine::database::card_db::CardDatabase;
+        use engine::game::scenario::{GameScenario, P0, P1};
+        use engine::game::scenario_db::GameScenarioDbExt;
+        use engine::types::game_state::WaitingFor;
+        use engine::types::identifiers::ObjectId;
+        use engine::types::mana::{ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+        use engine::types::zones::Zone;
+
+        let db = CardDatabase::from_integration_fixture_cached().unwrap();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain).with_mana_pool(
+            P0,
+            vec![ManaUnit::new(ManaType::White, ObjectId(0), false, vec![]); 3],
+        );
+        let visible = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db);
+        let secrets = ["Arbor Elf", "Llanowar Elves"]
+            .map(|name| (name, scenario.add_real_card(P0, name, Zone::Library, &db)));
+        let protection = scenario.add_real_card(P0, "Teferi's Protection", Zone::Hand, &db);
+        let mut runner = scenario.build();
+        // CR 701.40a: manifest both library cards face down without publishing their faces.
+        for _ in secrets {
+            engine::game::morph::manifest(runner.state_mut(), P0, &mut Vec::new()).unwrap();
+        }
+        for (_, id) in secrets {
+            assert!(runner.state().objects[&id].face_down);
+        }
+
+        runner.cast(protection).commit();
+        let settled = (0..2)
+            .map(|_| runner.act(GameAction::PassPriority).unwrap())
+            .find(|result| {
+                result
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, GameEvent::PermanentPhasedOut { .. }))
+            })
+            .expect("Teferi's Protection phases out all three permanents in one apply batch");
+        assert!(matches!(settled.waiting_for, WaitingFor::Priority { .. }));
+        assert!(runner.state().stack.is_empty());
+        assert_eq!(
+            settled
+                .events
+                .iter()
+                .filter(|event| { matches!(event, GameEvent::PermanentPhasedOut { .. }) })
+                .count(),
+            3
+        );
+
+        let state = runner.state();
+        let full_key = server_core::FullSessionKey {
+            game_code: "GAME01".to_string(),
+            generation: 1,
+        };
+        let source = game_executor::StateUpdateSource {
+            revision: 1,
+            state,
+            events: settled.events.as_slice().into(),
+            log_entries: &settled.log_entries,
+            decision: None,
+            saying: false,
+        }
+        .guarded(&full_key.game_code)
+        .unwrap();
+        let seat_frame = |seat| {
+            serde_json::to_value(build_state_update_message(
+                &source,
+                &full_key,
+                seat,
+                Vec::new(),
+                &[],
+            ))
+            .unwrap()
+        };
+        let owner = seat_frame(P0);
+        let opponent = seat_frame(P1);
+        let spectator = serde_json::to_value(
+            build_spectator_state_update_message(
+                &full_key,
+                state,
+                &source.events,
+                source.log_entries,
+                source.revision,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let log = &owner["data"]["log_entries"];
+        assert_eq!(log, &opponent["data"]["log_entries"]);
+        assert_eq!(log, &spectator["data"]["log_entries"]);
+        let entries = log.as_array().unwrap();
+        let serialized = serde_json::to_string(log).unwrap();
+        for (name, id) in secrets {
+            // CR 708.5: only the controller may inspect their face-down permanent, even phased out.
+            assert_eq!(
+                owner["data"]["state"]["objects"][id.0.to_string()]["name"],
+                name
+            );
+            assert!(!serialized.contains(name), "shared log disclosed {name}");
+            assert!(!serialized.contains(&format!("(unknown #{})", id.0)));
+            assert!(
+                entries
+                    .iter()
+                    .flat_map(|entry| entry["segments"].as_array().unwrap())
+                    .all(|segment| segment["value"]["object_id"] != serde_json::json!(id)),
+                "shared log disclosed the face-down permanent id {id:?}"
+            );
+        }
+
+        let mut phasing: Vec<String> = entries
+            .iter()
+            .filter(|entry| {
+                entry["category"] == "State" && entry["presentation"]["importance"] == "Context"
+            })
+            .map(|entry| {
+                entry["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|segment| {
+                        let value = &segment["value"];
+                        if let Some(text) = value.as_str() {
+                            text
+                        } else {
+                            assert_eq!(value["object_id"], serde_json::json!(visible));
+                            value["name"].as_str().unwrap()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        phasing.sort_unstable();
+        assert_eq!(
+            phasing,
+            [
+                "A permanent phased out",
+                "A permanent phased out",
+                "Grizzly Bears phased out"
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn game_spectator_reservation_rejects_when_game_is_at_cap() {
         let spectators: SharedGameSpectators = Arc::new(Mutex::new(HashMap::new()));
@@ -30086,7 +33273,7 @@ mod issue_4548_full_create_tests {
     }
 
     /// Like [`spawn_full_mode_server_with_db`] but with hosted-match spawning
-    /// fenced off (the production default), for the fence regression test.
+    /// switched off, for the kill-switch regression test.
     pub(super) async fn spawn_fenced_full_mode_server_with_db(
         db: CardDatabase,
     ) -> (
@@ -30242,6 +33429,13 @@ mod issue_4548_full_create_tests {
             &app_state.game_db,
             &app_state.db,
             &app_state.combos,
+            &app_state.context,
+            &app_state.draft_sessions,
+            &app_state.tournament_hosting,
+            &app_state.connections,
+            &app_state.game_spectators,
+            &app_state.draft_spectators,
+            &app_state.lobby_subscribers,
         )
         .await;
         settle_restored_pods(&scheduler, &test_match_context(&app_state), None).await;
@@ -41949,8 +45143,8 @@ mod issue_4548_full_create_tests {
                 name.to_string(),
                 engine::types::zones::Zone::Battlefield,
             );
-            flyer.power = Some(power);
-            flyer.toughness = Some(toughness);
+            flyer.set_power(Some(power));
+            flyer.set_toughness(Some(toughness));
             flyer.keywords = vec![engine::types::Keyword::Flying];
             state.objects.insert(id, flyer);
             state.battlefield.push_back(id);
@@ -43365,7 +46559,9 @@ mod issue_4548_full_create_tests {
         side.execute_batch("ALTER TABLE draft_sessions RENAME COLUMN session_json TO held_json;")
             .unwrap();
         assert!(app.game_db.load_all_drafts().unwrap().is_empty());
-        reaper.cleanup_if_due(&scheduler, None, &app.game_db).await;
+        reaper
+            .cleanup_if_due(&scheduler, None, &app.game_db, &[])
+            .await;
         assert!(app.game_db.load_all_drafts().is_err());
         kept(&path, &app, &reaper).await;
         side.execute_batch("ALTER TABLE draft_sessions RENAME COLUMN held_json TO session_json;")
@@ -43385,7 +46581,9 @@ mod issue_4548_full_create_tests {
             .map(|(code, _)| code)
             .collect();
         assert!(!read.iter().any(|code| code == "FIFODR") && read.contains(&legacy));
-        reaper.cleanup_if_due(&scheduler, None, &app.game_db).await;
+        reaper
+            .cleanup_if_due(&scheduler, None, &app.game_db, &[])
+            .await;
         kept(&path, &app, &reaper).await;
         side.execute_batch(
             "UPDATE draft_sessions SET session_json = (SELECT session_json FROM side_rows) WHERE draft_code = 'FIFODR';
@@ -43394,7 +46592,9 @@ mod issue_4548_full_create_tests {
         .unwrap();
 
         // The next call restores the row, and only then sweeps.
-        reaper.cleanup_if_due(&scheduler, None, &app.game_db).await;
+        reaper
+            .cleanup_if_due(&scheduler, None, &app.game_db, &[])
+            .await;
         let ages = super::fifo_scheduler_tests::draft_row_ages(&path);
         assert!(fresh(&ages, "FIFODR"));
         assert!(!ages.contains_key("FIFOBD") && !ages.contains_key("BROKEN"));
@@ -43440,6 +46640,23 @@ mod game_submission_tests {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tokio_tungstenite::MaybeTlsStream;
     use tokio_tungstenite::WebSocketStream;
+
+    /// The receipt instant must survive the application queue. A handler that
+    /// finally runs after earlier publication, broadcast and AI work must not
+    /// stamp the observation with its own later clock, or two timely packets
+    /// can be judged late.
+    #[test]
+    fn ingress_instant_survives_a_delayed_handler() {
+        let received_at = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .expect("the test clock supports a 30s interval");
+        let stamped = epoch_ms_at_ingress(received_at);
+        let handler_time = epoch_ms_at_ingress(std::time::Instant::now());
+        assert!(
+            handler_time.saturating_sub(stamped) >= 29_000,
+            "queued work kept the receipt instant: stamped={stamped}, handler={handler_time}"
+        );
+    }
 
     #[test]
     fn zero_count_debug_create_is_the_only_submission_no_op() {
@@ -44938,6 +48155,84 @@ mod game_submission_tests {
         result.expect("a hosted seat must be claimable and attachable");
     }
 
+    /// A return passes the identity check, then waits for the game while the
+    /// game is retired. It must not attach to what is left.
+    #[tokio::test]
+    async fn a_return_waiting_on_a_retired_table_is_refused() {
+        #[derive(Clone, Copy, Debug)]
+        enum Retirement {
+            None,
+            FullKeyRetired,
+            SessionRemoved,
+        }
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            for (code, retirement) in [
+                ("STANDS", Retirement::None),
+                ("KEYOFF", Retirement::FullKeyRetired),
+                ("REMOVD", Retirement::SessionRemoved),
+            ] {
+                let event = host_one_pairing(&app, &url, code, &deck).await;
+                let game_code = hosted_game_code(&app, code, event.pairing_id)
+                    .await
+                    .expect("hosted");
+                let mut seat = connect_and_hello(url.clone()).await;
+                let handle = app
+                    .sessions
+                    .lock()
+                    .await
+                    .session(&game_code)
+                    .expect("session");
+                let guard = handle.lock().await;
+                let full_key = guard.full_runtime.as_ref().expect("runtime").key.clone();
+                let baseline = Arc::strong_count(&handle);
+                send_test_message(
+                    &mut seat,
+                    &ClientMessage::Reconnect {
+                        game_code: game_code.clone(),
+                        player_token: guard.player_tokens[0].clone(),
+                        full_key: full_key.clone(),
+                    },
+                    false,
+                )
+                .await;
+                // The return has passed the identity check and waits here.
+                while Arc::strong_count(&handle) <= baseline {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                match retirement {
+                    Retirement::None => {}
+                    Retirement::FullKeyRetired => app
+                        .game_db
+                        .retire_full_key_for_test(&full_key)
+                        .expect("retire the Full key"),
+                    Retirement::SessionRemoved => {
+                        assert!(app.sessions.lock().await.remove_game(&game_code));
+                    }
+                }
+                drop(guard);
+                match (retirement, recv_server_message(&mut seat).await) {
+                    (Retirement::None, ServerMessage::GameStarted { .. }) => {}
+                    (
+                        Retirement::FullKeyRetired | Retirement::SessionRemoved,
+                        ServerMessage::Error { message, .. },
+                    ) => assert_eq!(message, "Reconnect session identity is no longer current"),
+                    (retirement, reply) => panic!("{retirement:?}: {reply:?}"),
+                }
+                assert_eq!(
+                    handle.lock().await.connected[0],
+                    matches!(retirement, Retirement::None),
+                    "{retirement:?}: a refused return changes no presence"
+                );
+            }
+        })
+        .await;
+        server.abort();
+        result.expect("a return must not attach to a retired game");
+    }
+
     /// Discovery and claims follow the tournament core, not stale bindings.
     /// Round one is hosted as two tables. Both round-one opponents drop, so
     /// the core settles both pairings by forfeit while their games remain
@@ -45204,8 +48499,3107 @@ mod game_submission_tests {
         result.expect("a claim must not outlive its table");
     }
 
-    /// With hosted spawning fenced off (production default until 2c seat
-    /// delivery), an accepted tournament action that WOULD host a pairing
+    /// A one-pairing event hosted by its last deck submission over the wire.
+    struct HostedPairing {
+        seeded: SeededHostedEvent,
+        pairing_id: lobby_broker::tournament::PairingId,
+        /// In seat order.
+        players: Vec<String>,
+        /// An unseated socket for tournament frames.
+        actor: TournamentTestSocket,
+    }
+
+    async fn host_one_pairing(
+        app: &AppState,
+        url: &str,
+        code: &str,
+        deck: &DeckData,
+    ) -> HostedPairing {
+        let seeded = seed_event_awaiting_last_deck(app, code, deck, 2).await;
+        let pairing_id = seeded.round_one[0];
+        let players = pairing_players(app, code, pairing_id).await;
+        let mut actor = connect_and_hello(url.to_string()).await;
+        acked_view(
+            &mut actor,
+            ClientMessage::SubmitTournamentDeck {
+                code: code.to_string(),
+                player_token: seeded.tokens[&seeded.last].clone(),
+                deck: deck.clone(),
+                request_id: Some(TournamentRequestId(1)),
+            },
+            TournamentRequestId(1),
+        )
+        .await;
+        get_tournament_view(&mut actor, code).await;
+        HostedPairing {
+            seeded,
+            pairing_id,
+            players,
+            actor,
+        }
+    }
+
+    async fn hosted_game_code(
+        app: &AppState,
+        code: &str,
+        pairing_id: lobby_broker::tournament::PairingId,
+    ) -> Option<String> {
+        app.tournament_hosting
+            .lock()
+            .await
+            .game_code_for(code, pairing_id)
+            .map(str::to_string)
+    }
+
+    /// Claim `key`'s seat on a new socket and attach to it, as a client does.
+    async fn claim_and_attach(
+        app: &AppState,
+        url: &str,
+        code: &str,
+        event: &HostedPairing,
+        key: &str,
+    ) -> TournamentTestSocket {
+        claim_and_attach_seat(app, url, code, event.pairing_id, &event.seeded.tokens[key]).await
+    }
+
+    /// Claim the seat `token` holds in `pairing_id`'s live table on a new
+    /// socket and attach to it, as a client does.
+    async fn claim_and_attach_seat(
+        app: &AppState,
+        url: &str,
+        code: &str,
+        pairing_id: lobby_broker::tournament::PairingId,
+        token: &str,
+    ) -> TournamentTestSocket {
+        let game_code = hosted_game_code(app, code, pairing_id)
+            .await
+            .expect("a live table");
+        let mut socket = connect_and_hello(url.to_string()).await;
+        send_test_message(&mut socket, &claim_frame(code, token, 50), false).await;
+        let (full_key, player_token, your_player) = expect_grant(
+            recv_server_message(&mut socket).await,
+            50,
+            code,
+            pairing_id,
+            &game_code,
+        );
+        send_test_message(
+            &mut socket,
+            &ClientMessage::Reconnect {
+                game_code,
+                player_token,
+                full_key,
+            },
+            false,
+        )
+        .await;
+        loop {
+            match recv_server_message(&mut socket).await {
+                ServerMessage::GameStarted {
+                    your_player: attached,
+                    ..
+                } => {
+                    assert_eq!(attached, your_player);
+                    return socket;
+                }
+                ServerMessage::Error { message, .. } => panic!("attach refused: {message}"),
+                _ => continue,
+            }
+        }
+    }
+
+    /// Close a seat's socket and wait for the server to record the departure.
+    async fn leave_table(
+        app: &AppState,
+        game_code: &str,
+        socket: TournamentTestSocket,
+        player: PlayerId,
+    ) {
+        drop(socket);
+        while !app
+            .sessions
+            .lock()
+            .await
+            .reconnect
+            .is_disconnected(game_code, player)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Rewrite a departed seat's record: left `left_ago` before now, with
+    /// `grace` to return.
+    async fn backdate_absence(
+        app: &AppState,
+        game_code: &str,
+        player: PlayerId,
+        left_ago: Duration,
+        grace: Duration,
+    ) {
+        let mut registry = app.sessions.lock().await;
+        assert!(registry.reconnect.is_disconnected(game_code, player));
+        registry
+            .reconnect
+            .record_disconnect(game_code, player, grace, Instant::now() - left_ago);
+    }
+
+    /// The production maintenance worker over `app`.
+    fn spawn_reaper(app: &AppState) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(run_background_reaper(
+            StaleSessionReaper::default(),
+            None,
+            app.sessions.clone(),
+            app.draft_sessions.clone(),
+            app.connections.clone(),
+            app.draft_spectators.clone(),
+            app.game_spectators.clone(),
+            app.lobby.clone(),
+            app.lobby_subscribers.clone(),
+            app.game_db.clone(),
+            app.tournament_hosting.clone(),
+            Some(TournamentRehostConfig {
+                db: app.db.clone(),
+                combos: app.combos.clone(),
+                executor: app.context.game_executor.clone(),
+                max_games: app.context.limits.max_games,
+            }),
+        ))
+    }
+
+    /// A 2-`loser_wins` hosted result, as the tournament records it.
+    fn decisive(
+        winner: &str,
+        loser: &str,
+        loser_wins: u8,
+    ) -> Option<lobby_broker::tournament::PairingOutcome> {
+        Some(lobby_broker::tournament::PairingOutcome::Reported(
+            lobby_broker::tournament::PodOutcome::Decisive {
+                winner: winner.to_string(),
+                game_wins: HashMap::from([
+                    (winner.to_string(), 2),
+                    (loser.to_string(), loser_wins),
+                ]),
+            },
+        ))
+    }
+
+    /// The newest tournament view `observer` has been sent.
+    async fn last_tournament_update(observer: &mut TournamentTestSocket) -> TournamentView {
+        frames_until_barrier(observer)
+            .await
+            .into_iter()
+            .filter_map(|frame| match frame {
+                ServerMessage::TournamentUpdate { view, .. } => Some(view),
+                _ => None,
+            })
+            .next_back()
+            .expect("subscribers see the change")
+    }
+
+    async fn sweep_tables_at(app: &AppState, now: Instant) {
+        sweep_tables_with_clock(app, now, &SysEnv).await;
+    }
+
+    /// [`sweep_tables_at`], with the events' wall clock read from `clock`.
+    async fn sweep_tables_with_clock(
+        app: &AppState,
+        now: Instant,
+        clock: &(impl BrokerEnv + Sync),
+    ) {
+        sweep_hosted_tables(
+            &app.sessions,
+            &app.connections,
+            &app.game_spectators,
+            &app.lobby,
+            &app.lobby_subscribers,
+            &app.tournament_hosting,
+            &app.game_db,
+            now,
+            clock,
+        )
+        .await;
+    }
+
+    async fn terminal_display(
+        socket: &mut TournamentTestSocket,
+    ) -> server_core::TerminalMatchDisplay {
+        loop {
+            match recv_server_message(socket).await {
+                ServerMessage::TerminalResult { delivery } => {
+                    return delivery.expect("a terminal delivery").display
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Both seats of `game_code` attached: take the opening decisions, each
+    /// from its own seat, until the match is being played.
+    async fn play_opening_decisions(
+        app: &AppState,
+        game_code: &str,
+        seats: &mut [TournamentTestSocket],
+    ) {
+        use engine::types::actions::MulliganChoice;
+        use engine::types::game_state::WaitingFor;
+
+        let handle = app
+            .sessions
+            .lock()
+            .await
+            .session(game_code)
+            .expect("session");
+        assert_eq!(handle.lock().await.connected, vec![true, true]);
+        for _ in 0..8 {
+            let (seat, action) = match &handle.lock().await.state.waiting_for {
+                WaitingFor::ChooseStartingPlayer { player, .. } => (
+                    *player,
+                    GameAction::ChooseStartingPlayer {
+                        player: PlayerId(0),
+                    },
+                ),
+                WaitingFor::MulliganDecision { pending, .. } => (
+                    pending[0].player,
+                    GameAction::MulliganDecision {
+                        choice: MulliganChoice::Keep,
+                    },
+                ),
+                _ => break,
+            };
+            let revision = handle.lock().await.state_revision;
+            send_test_message(
+                &mut seats[usize::from(seat.0)],
+                &ClientMessage::Action { action },
+                false,
+            )
+            .await;
+            while handle.lock().await.state_revision == revision {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert!(
+            matches!(
+                handle.lock().await.state.waiting_for,
+                WaitingFor::Priority { .. }
+            ),
+            "reach guard: the match is being played"
+        );
+    }
+
+    /// The whole hosted match over real sockets: both entrants claim and
+    /// attach, take their opening decisions, and one concedes the match. The
+    /// result reaches the standings and the table is released.
+    #[tokio::test]
+    async fn two_entrants_claim_play_and_finish_a_hosted_match() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+
+            send_test_message(&mut seats[1], &ClientMessage::ConcedeMatch, false).await;
+            assert_eq!(
+                terminal_display(&mut seats[0]).await.winner,
+                Some(PlayerId(0))
+            );
+            while hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .is_some()
+                || app.sessions.lock().await.game_count() > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let view = get_tournament_view(&mut event.actor, code).await;
+            let (winner, loser) = (&event.players[0], &event.players[1]);
+            assert_eq!(view.pairings[0].outcome, decisive(winner, loser, 0));
+            assert_eq!(view.pairings[0].game_code, None);
+            let points = |key: &String| {
+                view.standings
+                    .iter()
+                    .find(|row| &row.player_key == key)
+                    .expect("standing")
+                    .match_points
+            };
+            assert_eq!((points(winner), points(loser)), (3, 0));
+        })
+        .await;
+        server.abort();
+        result.expect("a hosted match must be playable end to end");
+    }
+
+    /// One entrant's grace runs out while the other is at the table: the
+    /// maintenance worker ends the match as their loss, they keep the games
+    /// they had won, and nothing is re-hosted. While both are at the table, and
+    /// while the leaver may still return, the table stands.
+    #[tokio::test]
+    async fn an_entrant_gone_past_grace_forfeits_to_the_one_at_the_table() {
+        use lobby_broker::tournament::ReportGate;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut observer = connect_and_hello(url.clone()).await;
+            send_test_message(&mut observer, &ClientMessage::SubscribeLobby, false).await;
+            frames_until_barrier(&mut observer).await;
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let update = last_tournament_update(&mut observer).await;
+            assert_eq!(update.pairings[0].game_code.as_ref(), Some(&game_code));
+            assert_eq!(update.pairings[0].report_gate, ReportGate::Hosted);
+            let leaver = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let mut stayer = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+            lock_session(&app.sessions, &game_code)
+                .await
+                .expect("session")
+                .state
+                .match_score
+                .p0_wins = 1;
+
+            sweep_tables_at(&app, Instant::now() + server_core::UNCLAIMED_TABLE_TTL * 2).await;
+            assert!(app.sessions.lock().await.contains_game(&game_code));
+
+            leave_table(&app, &game_code, leaver, PlayerId(0)).await;
+            sweep_tables_at(&app, Instant::now()).await;
+            assert!(
+                app.sessions.lock().await.contains_game(&game_code),
+                "an entrant inside their grace still has a match"
+            );
+
+            backdate_absence(
+                &app,
+                &game_code,
+                PlayerId(0),
+                Duration::from_secs(300),
+                Duration::from_secs(120),
+            )
+            .await;
+            // The worker's ordinary disconnect sweep runs first and must leave
+            // this table to the hosted one.
+            let reaper = spawn_reaper(&app);
+            let display = terminal_display(&mut stayer).await;
+            assert_eq!(display.winner, Some(PlayerId(1)));
+            while hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            reaper.abort();
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[1], &event.players[0], 1)
+            );
+            let update = last_tournament_update(&mut observer).await;
+            assert_eq!(update.pairings[0].outcome, view.pairings[0].outcome);
+            assert_eq!(update.pairings[0].game_code, None);
+            assert_eq!(app.sessions.lock().await.game_count(), 0);
+            assert!(app
+                .tournament_hosting
+                .lock()
+                .await
+                .pending_rehost_tournaments()
+                .is_empty());
+        })
+        .await;
+        server.abort();
+        result.expect("a lapsed entrant must forfeit");
+    }
+
+    /// Entrant `key` drops out of the tournament.
+    fn drop_frame(code: &str, event: &HostedPairing, key: &str, id: u64) -> ClientMessage {
+        ClientMessage::DropFromTournament {
+            code: code.to_string(),
+            player_token: event.seeded.tokens[key].clone(),
+            request_id: Some(TournamentRequestId(id)),
+        }
+    }
+
+    /// What a seat is shown of its game's end, up to the terminal.
+    struct CompletionSeen {
+        /// The winner of every `GameOver` event in a state update.
+        event_winners: Vec<Option<PlayerId>>,
+        /// The outcome the last state update's wait named, if it was over.
+        state_winner: Option<Option<PlayerId>>,
+        display: server_core::TerminalMatchDisplay,
+        /// The final view's wait.
+        final_view_wait: serde_json::Value,
+    }
+
+    impl CompletionSeen {
+        /// Every frame that carries an outcome names `winner`.
+        fn assert_one_outcome(&self, winner: Option<PlayerId>) {
+            assert!(
+                !self.event_winners.is_empty(),
+                "reach guard: a result-bearing update was published"
+            );
+            assert!(
+                self.event_winners.iter().all(|seen| *seen == winner),
+                "every GameOver event names {winner:?}: {:?}",
+                self.event_winners
+            );
+            assert_eq!(self.state_winner, Some(winner));
+            assert_eq!(self.display.winner, winner);
+            assert_eq!(
+                self.final_view_wait,
+                serde_json::to_value(engine::types::game_state::WaitingFor::GameOver { winner })
+                    .unwrap()
+            );
+        }
+    }
+
+    async fn completion_seen(socket: &mut TournamentTestSocket) -> CompletionSeen {
+        use engine::types::events::GameEvent;
+        use engine::types::game_state::WaitingFor;
+
+        let mut event_winners = Vec::new();
+        let mut state_winner = None;
+        loop {
+            match recv_server_message(socket).await {
+                ServerMessage::StateUpdate { state, events, .. } => {
+                    event_winners.extend(events.iter().filter_map(|event| match event {
+                        GameEvent::GameOver { winner } => Some(*winner),
+                        _ => None,
+                    }));
+                    state_winner = match state.waiting_for {
+                        WaitingFor::GameOver { winner } => Some(winner),
+                        _ => None,
+                    };
+                }
+                ServerMessage::TerminalResult { delivery } => {
+                    let delivery = delivery.expect("a terminal delivery");
+                    let final_view: serde_json::Value = serde_json::from_str(
+                        delivery.final_view.as_ref().expect("a final view").get(),
+                    )
+                    .unwrap();
+                    return CompletionSeen {
+                        event_winners,
+                        state_winner,
+                        display: delivery.display,
+                        final_view_wait: final_view["waiting_for"].clone(),
+                    };
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Pause every terminal commit at its start. The returned receiver is told
+    /// each time one reaches the pause; each send on the returned sender lets
+    /// one through.
+    fn pause_terminal_commits(
+        app: &AppState,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = std::sync::Mutex::new(entered_tx);
+        let release_rx = std::sync::Mutex::new(release_rx);
+        app.game_db.set_terminal_prepare_hook(Arc::new(
+            move |_key: &server_core::FullSessionKey| {
+                let _ = entered_tx.lock().unwrap().send(());
+                let _ = release_rx.lock().unwrap().recv();
+            },
+        ));
+        (entered_rx, release_tx)
+    }
+
+    /// A drop that arrives while a disconnect forfeit is being committed waits
+    /// for the handoff: the bracket keeps the forfeit's result, and the
+    /// terminal names the same winner. The later drop changes nothing.
+    #[tokio::test]
+    async fn a_drop_during_a_forfeit_commit_keeps_the_forfeit_result() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let leaver = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let mut stayer = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+            leave_table(&app, &game_code, leaver, PlayerId(0)).await;
+            backdate_absence(
+                &app,
+                &game_code,
+                PlayerId(0),
+                Duration::from_secs(300),
+                Duration::from_secs(120),
+            )
+            .await;
+            let (entered, release) = pause_terminal_commits(&app);
+            let entered = tokio::task::spawn_blocking(move || entered.recv());
+
+            // The forfeit's commit is under way when the winner drops.
+            let sweep = tokio::spawn({
+                let app = app.clone();
+                async move { sweep_tables_at(&app, Instant::now()).await }
+            });
+            entered
+                .await
+                .unwrap()
+                .expect("the forfeit reaches its commit");
+            // The handoff holds the lobby across the commit, so a drop, which
+            // is settled under the lobby guard, cannot land inside it however
+            // the two are scheduled.
+            assert!(
+                app.lobby.try_lock().is_err(),
+                "the lobby is held from the standing read through the commit"
+            );
+            let dropper = event.players[1].clone();
+            let frame = drop_frame(code, &event, &dropper, 70);
+            send_test_message(&mut event.actor, &frame, false).await;
+            release.send(()).unwrap();
+            sweep.await.expect("sweep");
+            match recv_server_message(&mut event.actor).await {
+                ServerMessage::TournamentActionAck { request_id, .. } => {
+                    assert_eq!(request_id, TournamentRequestId(70))
+                }
+                other => panic!("expected the drop's ack, got {other:?}"),
+            }
+
+            let display = terminal_display(&mut stayer).await;
+            assert_eq!(display.winner, Some(PlayerId(1)));
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[1], &event.players[0], 0),
+                "the bracket keeps the result the terminal names"
+            );
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+        })
+        .await;
+        server.abort();
+        result.expect("a drop must not contradict a committed forfeit");
+    }
+
+    /// A drop that settles the pairing before the game's terminal is committed
+    /// wins: the terminal both entrants are sent names the bracket's winner,
+    /// not the game's.
+    #[tokio::test]
+    async fn a_drop_before_the_terminal_commit_names_the_bracket_winner() {
+        use lobby_broker::tournament::PairingOutcome;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+
+            // Seat 1 concedes, so the game is seat 0's; seat 0 drops before
+            // that result is committed, so the bracket is seat 1's.
+            let gate = app.context.socket_hooks.arm_terminal_prepare();
+            send_test_message(&mut seats[1], &ClientMessage::ConcedeMatch, false).await;
+            gate.entered.notified().await;
+            let dropper = event.players[0].clone();
+            let frame = drop_frame(code, &event, &dropper, 71);
+            acked_view(&mut event.actor, frame, TournamentRequestId(71)).await;
+            gate.release.notify_one();
+
+            let settled = PairingOutcome::Forfeit {
+                winner: event.players[1].clone(),
+            };
+            for seat in &mut seats {
+                let seen = completion_seen(seat).await;
+                seen.assert_one_outcome(Some(PlayerId(1)));
+                assert_eq!(seen.display.reason, SETTLED_BY_TOURNAMENT);
+            }
+            while hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(view.pairings[0].outcome, Some(settled));
+        })
+        .await;
+        server.abort();
+        result.expect("a terminal must not contradict the bracket");
+    }
+
+    /// A hosted result already in the bracket stays there when an entrant drops
+    /// afterwards, and the terminal they were sent agrees with it.
+    #[tokio::test]
+    async fn a_drop_after_a_hosted_result_keeps_the_result() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let leaver = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let mut stayer = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+            leave_table(&app, &game_code, leaver, PlayerId(0)).await;
+            backdate_absence(
+                &app,
+                &game_code,
+                PlayerId(0),
+                Duration::from_secs(300),
+                Duration::from_secs(120),
+            )
+            .await;
+            sweep_tables_at(&app, Instant::now()).await;
+            assert_eq!(
+                terminal_display(&mut stayer).await.winner,
+                Some(PlayerId(1))
+            );
+
+            let dropper = event.players[1].clone();
+            let frame = drop_frame(code, &event, &dropper, 72);
+            acked_view(&mut event.actor, frame, TournamentRequestId(72)).await;
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[1], &event.players[0], 0)
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("a later drop must not replace a hosted result");
+    }
+
+    /// A clock past an in-progress event's abandonment window.
+    struct EventAbandoned;
+
+    impl BrokerEnv for EventAbandoned {
+        fn now_ms(&self) -> u64 {
+            SysEnv.now_ms() + (lobby_broker::tournament::IN_PROGRESS_ABANDON_SECS + 60) * 1_000
+        }
+        fn new_token(&self) -> String {
+            SysEnv.new_token()
+        }
+        fn new_game_code(&self) -> String {
+            SysEnv.new_game_code()
+        }
+    }
+
+    /// The production expiry sweep, at a clock past every in-progress event's
+    /// abandonment window.
+    async fn expire_events(app: &AppState) {
+        let sweep = LobbyExpirySweep::default();
+        let routes =
+            ExpiredLobbyRoutes::capture(&sweep, &app.connections, &app.game_spectators).await;
+        finish_lobby_expiry_sweep(
+            &app.lobby,
+            &app.lobby_subscribers,
+            &app.connections,
+            &app.game_spectators,
+            &app.sessions,
+            &app.tournament_hosting,
+            &app.game_db,
+            &sweep,
+            routes,
+            &EventAbandoned,
+        )
+        .await;
+    }
+
+    /// A clock a minute short of an in-progress event's abandonment window.
+    struct EventNearlyAbandoned;
+
+    impl BrokerEnv for EventNearlyAbandoned {
+        fn now_ms(&self) -> u64 {
+            SysEnv.now_ms() + (lobby_broker::tournament::IN_PROGRESS_ABANDON_SECS - 60) * 1_000
+        }
+        fn new_token(&self) -> String {
+            SysEnv.new_token()
+        }
+        fn new_game_code(&self) -> String {
+            SysEnv.new_game_code()
+        }
+    }
+
+    /// Two events whose first tables nobody came to, near their abandonment
+    /// window. In one, an entrant claims and sits down at the reopened table:
+    /// that is play, so the event stays live and keeps the table through the
+    /// expiry sweep. In the other, claims for both pairings open tables
+    /// nobody sits at: the event is abandoned on time.
+    #[tokio::test]
+    async fn play_at_a_reopened_table_keeps_its_event_live() {
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let (playing, idle) = ("PLAYING", "IDLE");
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            let playing_event = seed_event_awaiting_last_deck(&app, playing, &deck, 2).await;
+            let idle_event = seed_event_awaiting_last_deck(&app, idle, &deck, 4).await;
+            let mut actor = connect_and_hello(url.clone()).await;
+            for (id, (code, event)) in [(playing, &playing_event), (idle, &idle_event)]
+                .into_iter()
+                .enumerate()
+            {
+                let request_id = TournamentRequestId(id as u64 + 1);
+                acked_view(
+                    &mut actor,
+                    ClientMessage::SubmitTournamentDeck {
+                        code: code.to_string(),
+                        player_token: event.tokens[&event.last].clone(),
+                        deck: deck.clone(),
+                        request_id: Some(request_id),
+                    },
+                    request_id,
+                )
+                .await;
+            }
+            let tables = || {
+                let app = app.clone();
+                async move { app.tournament_hosting.lock().await.tables() }
+            };
+            // Hosting follows the ack, so wait for it before reclaiming.
+            frames_until_barrier(&mut actor).await;
+            while !tables().await.is_empty() {
+                let long =
+                    Instant::now() + server_core::UNCLAIMED_TABLE_TTL + Duration::from_secs(1);
+                sweep_tables_with_clock(&app, long, &EventNearlyAbandoned).await;
+                tokio::task::yield_now().await;
+            }
+            let status = |code: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.lobby
+                        .lock()
+                        .await
+                        .tournaments()
+                        .get(code)
+                        .expect("kept")
+                        .status
+                }
+            };
+
+            // An entrant of the playing event claims and sits down, near the
+            // event's limit.
+            let pairing_id = playing_event.round_one[0];
+            let entrant = &pairing_players(&app, playing, pairing_id).await[0];
+            let mut seat = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut seat,
+                &claim_frame(playing, &playing_event.tokens[entrant], 2),
+                false,
+            )
+            .await;
+            let reply = recv_server_message(&mut seat).await;
+            let game = hosted_game_code(&app, playing, pairing_id)
+                .await
+                .expect("the claim reopens the pairing");
+            let (full_key, player_token, _) = expect_grant(reply, 2, playing, pairing_id, &game);
+            send_test_message(
+                &mut seat,
+                &ClientMessage::Reconnect {
+                    game_code: game.clone(),
+                    player_token,
+                    full_key,
+                },
+                false,
+            )
+            .await;
+            assert!(matches!(
+                recv_server_message(&mut seat).await,
+                ServerMessage::GameStarted { .. }
+            ));
+            let key = tables()
+                .await
+                .into_iter()
+                .find(|table| table.code == playing)
+                .expect("bound")
+                .key;
+            while app.tournament_hosting.lock().await.awaits_entrants(&key) {
+                sweep_tables_with_clock(&app, Instant::now(), &EventNearlyAbandoned).await;
+                tokio::task::yield_now().await;
+            }
+
+            // Claims open the idle event's tables one after the other, and
+            // nobody sits at either.
+            let mut claimant = connect_and_hello(url.clone()).await;
+            for (id, pairing_id) in idle_event.round_one.iter().enumerate() {
+                let entrant = &pairing_players(&app, idle, *pairing_id).await[0];
+                send_test_message(
+                    &mut claimant,
+                    &claim_frame(idle, &idle_event.tokens[entrant], 10 + id as u64),
+                    false,
+                )
+                .await;
+                assert!(matches!(
+                    recv_server_message(&mut claimant).await,
+                    ServerMessage::HostedSeatGranted { .. }
+                ));
+                while tables().await.iter().any(|table| table.code == idle) {
+                    let short =
+                        Instant::now() + server_core::REOPENED_TABLE_TTL + Duration::from_secs(1);
+                    sweep_tables_with_clock(&app, short, &EventNearlyAbandoned).await;
+                    tokio::task::yield_now().await;
+                }
+            }
+
+            expire_events(&app).await;
+            assert_eq!(status(idle).await, TournamentStatus::Abandoned);
+            assert_eq!(
+                status(playing).await,
+                TournamentStatus::InProgress,
+                "play at the reopened table keeps the event live"
+            );
+            assert!(app.sessions.lock().await.contains_game(&game));
+            assert_eq!(
+                hosted_game_code(&app, playing, pairing_id).await.as_deref(),
+                Some(game.as_str())
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("play at a reopened table must keep its event live");
+    }
+
+    /// An event that expires while its hosted match is finishing, and reaches
+    /// the handoff first, ends the match with no result: every frame both seats
+    /// see says so, the bracket records nothing, and the table is gone for good.
+    #[tokio::test]
+    async fn an_expiry_ahead_of_a_finishing_match_ends_it_without_a_result() {
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+            let key = lock_session(&app.sessions, &game_code)
+                .await
+                .expect("session")
+                .full_runtime
+                .as_ref()
+                .expect("runtime")
+                .key
+                .clone();
+
+            // Seat 1 concedes the match; the event expires before that result
+            // is committed.
+            let gate = app.context.socket_hooks.arm_terminal_prepare();
+            send_test_message(&mut seats[1], &ClientMessage::ConcedeMatch, false).await;
+            gate.entered.notified().await;
+            let expiry = tokio::spawn({
+                let app = app.clone();
+                async move { expire_events(&app).await }
+            });
+            while app
+                .lobby
+                .lock()
+                .await
+                .tournaments()
+                .get(code)
+                .map(|meta| meta.status)
+                != Some(TournamentStatus::Abandoned)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            gate.release.notify_one();
+
+            for seat in &mut seats {
+                let seen = completion_seen(seat).await;
+                seen.assert_one_outcome(None);
+                assert_eq!(seen.display.reason, SettledBy::EventEnded.reason());
+            }
+            expiry.await.expect("expiry");
+            assert!(!app.sessions.lock().await.contains_game(&game_code));
+            assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+            assert!(app
+                .game_db
+                .load_active_full_sessions()
+                .unwrap()
+                .iter()
+                .all(|restored| restored.key != key));
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(view.pairings[0].outcome, None);
+        })
+        .await;
+        server.abort();
+        result.expect("an expiry that wins the handoff must leave no result");
+    }
+
+    /// A hosted match a game action ends, with the pairing settled by a drop
+    /// before that result reaches the handoff: the action path publishes the
+    /// bracket's outcome in place of the game's, in every frame both seats see.
+    #[tokio::test]
+    async fn an_action_that_ends_a_settled_match_publishes_the_bracket_winner() {
+        use lobby_broker::tournament::PairingOutcome;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+            // Seat 0 has taken the first game of the best-of-three, so the
+            // game seat 1 concedes next ends the match.
+            lock_session(&app.sessions, &game_code)
+                .await
+                .expect("session")
+                .state
+                .match_score
+                .p0_wins = 1;
+
+            // The game is seat 0's; seat 0 drops before that result reaches
+            // the handoff, so the bracket is seat 1's.
+            let gate = app.context.game_executor.arm_terminal_handoff();
+            send_test_message(
+                &mut seats[1],
+                &ClientMessage::Action {
+                    action: GameAction::Concede {
+                        player_id: PlayerId(1),
+                    },
+                },
+                false,
+            )
+            .await;
+            gate.entered.notified().await;
+            let dropper = event.players[0].clone();
+            let frame = drop_frame(code, &event, &dropper, 73);
+            acked_view(&mut event.actor, frame, TournamentRequestId(73)).await;
+            gate.release.notify_one();
+
+            for seat in &mut seats {
+                let seen = completion_seen(seat).await;
+                seen.assert_one_outcome(Some(PlayerId(1)));
+                assert_eq!(seen.display.reason, SETTLED_BY_TOURNAMENT);
+            }
+            while app.sessions.lock().await.contains_game(&game_code) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!app.connections.lock().await.contains_key(&game_code));
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                Some(PairingOutcome::Forfeit {
+                    winner: event.players[1].clone(),
+                })
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("an action-ended terminal must not contradict the bracket");
+    }
+
+    /// A hosted finish that reaches the handoff before its event expires keeps
+    /// its result: the bracket records it, both seats are shown the game's
+    /// winner, and the expiry finds no table left to end.
+    #[tokio::test]
+    async fn a_finish_ahead_of_an_expiry_keeps_its_result() {
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+            let key = lock_session(&app.sessions, &game_code)
+                .await
+                .expect("session")
+                .full_runtime
+                .as_ref()
+                .expect("runtime")
+                .key
+                .clone();
+
+            // Seat 1 concedes the match; its commit is inside the handoff when
+            // the event expires.
+            let (entered, release) = pause_terminal_commits(&app);
+            let entered = tokio::task::spawn_blocking(move || entered.recv());
+            send_test_message(&mut seats[1], &ClientMessage::ConcedeMatch, false).await;
+            entered
+                .await
+                .unwrap()
+                .expect("the concession reaches its commit");
+            let expiry = tokio::spawn({
+                let app = app.clone();
+                async move { expire_events(&app).await }
+            });
+            // The handoff holds the lobby across the commit, so the expiry
+            // cannot mark the event ended inside it.
+            assert!(
+                app.lobby.try_lock().is_err(),
+                "the lobby is held from the standing read through the commit"
+            );
+            release.send(()).unwrap();
+            expiry.await.expect("expiry");
+            assert_eq!(
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments()
+                    .get(code)
+                    .expect("kept")
+                    .status,
+                TournamentStatus::Abandoned,
+                "reach guard: the event expired"
+            );
+
+            for seat in &mut seats {
+                let seen = completion_seen(seat).await;
+                seen.assert_one_outcome(Some(PlayerId(0)));
+                assert_ne!(seen.display.reason, SettledBy::EventEnded.reason());
+            }
+            while app.sessions.lock().await.contains_game(&game_code) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+            assert!(app
+                .game_db
+                .load_active_full_sessions()
+                .unwrap()
+                .iter()
+                .all(|restored| restored.key != key));
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[0], &event.players[1], 0),
+                "the bracket keeps the result the finish reported"
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("a finish that wins the handoff must keep its result");
+    }
+
+    /// A match whose result is committed, but whose deliveries cannot be read
+    /// back the first time, still ends: the conceding seat is answered with
+    /// the read failure, the session and its routes retire, and the pairing is
+    /// settled once with the committed result.
+    #[tokio::test]
+    async fn a_delivery_read_failure_after_the_commit_still_retires_the_table() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+
+            app.game_db.fail_next_delivery_reads(1);
+            send_test_message(&mut seats[1], &ClientMessage::ConcedeMatch, false).await;
+            let frames = frames_until_error(&mut seats[1]).await;
+            assert!(
+                error_message(&frames).starts_with("Failed to load terminal delivery"),
+                "reach: the read-back failed after the commit: {frames:?}"
+            );
+            let (_, display) = app
+                .game_db
+                .full_terminal_display(&game_code, None)
+                .unwrap()
+                .expect("the committed terminal");
+            assert_eq!(display.winner, Some(PlayerId(0)));
+            while app.sessions.lock().await.contains_game(&game_code) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(!app.connections.lock().await.contains_key(&game_code));
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[0], &event.players[1], 0)
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("a committed result must retire its table");
+    }
+
+    /// An expiry whose terminal cannot be written, with the game still active,
+    /// leaves the match exactly as the database has it: still being played in
+    /// memory and by a returning entrant, and saved still in play. The table stays
+    /// bound, and once the terminal can be written the hosted sweep ends the
+    /// match with no result.
+    #[tokio::test]
+    async fn a_failed_expiry_leaves_the_match_in_play() {
+        use engine::types::game_state::WaitingFor;
+        use engine::types::match_config::MatchPhase;
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seats = Vec::new();
+            for key in &event.players {
+                seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+            }
+            play_opening_decisions(&app, &game_code, &mut seats).await;
+            let (key, token0, before_revision) = {
+                let session = lock_session(&app.sessions, &game_code)
+                    .await
+                    .expect("session");
+                (
+                    session.full_runtime.as_ref().expect("runtime").key.clone(),
+                    session.player_tokens[0].clone(),
+                    session.state_revision,
+                )
+            };
+
+            let key_for_retry = key.clone();
+            app.game_db
+                .plant_terminal_conflict(&key)
+                .expect("plant the terminal conflict");
+            expire_events(&app).await;
+            assert_eq!(
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments()
+                    .get(code)
+                    .expect("kept")
+                    .status,
+                TournamentStatus::Abandoned,
+                "reach guard: the event expired"
+            );
+            assert_eq!(
+                app.game_db.load_active_full_key(&game_code).unwrap(),
+                Some(key.clone()),
+                "reach guard: the terminal was not written"
+            );
+
+            // In memory: the match the database still has, unsettled.
+            {
+                let session = lock_session(&app.sessions, &game_code)
+                    .await
+                    .expect("the game stays");
+                assert_eq!(session.state_revision, before_revision);
+                assert_eq!(session.state.match_phase, MatchPhase::InGame);
+                assert!(matches!(
+                    session.state.waiting_for,
+                    WaitingFor::Priority { .. }
+                ));
+            }
+            assert_eq!(
+                hosted_game_code(&app, code, event.pairing_id).await,
+                Some(game_code.clone()),
+                "the table stays bound for the sweep to retry"
+            );
+
+            // The saved snapshot is still the match in play: the settlement
+            // was only staged.
+            let snapshot = app
+                .game_db
+                .load_active_full_sessions()
+                .unwrap()
+                .into_iter()
+                .find(|restored| restored.key == key)
+                .expect("the active game is restorable");
+            let restored = GameSession::from_persisted(
+                snapshot.persisted,
+                &Arc::new(CardDatabase::default()),
+                &ComboTable::default(),
+            )
+            .expect("the snapshot restores");
+            assert_eq!(restored.state.match_phase, MatchPhase::InGame);
+            assert!(!matches!(
+                restored.state.waiting_for,
+                WaitingFor::GameOver { .. }
+            ));
+
+            // A returning entrant attaches to it and plays on.
+            let mut seats = seats.into_iter();
+            leave_table(&app, &game_code, seats.next().unwrap(), PlayerId(0)).await;
+            let mut other = seats.next().unwrap();
+            let mut back = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut back,
+                &ClientMessage::Reconnect {
+                    game_code: game_code.clone(),
+                    player_token: token0,
+                    full_key: key,
+                },
+                false,
+            )
+            .await;
+            loop {
+                match recv_server_message(&mut back).await {
+                    ServerMessage::GameStarted { state, .. } => {
+                        assert_eq!(state.match_phase, MatchPhase::InGame);
+                        assert!(matches!(state.waiting_for, WaitingFor::Priority { .. }));
+                        break;
+                    }
+                    ServerMessage::Error { message, .. } => panic!("reattach refused: {message}"),
+                    _ => continue,
+                }
+            }
+            let handle = app
+                .sessions
+                .lock()
+                .await
+                .session(&game_code)
+                .expect("session");
+            let (holder, revision) = {
+                let session = handle.lock().await;
+                let WaitingFor::Priority { player } = session.state.waiting_for else {
+                    panic!("the match is being played");
+                };
+                (player, session.state_revision)
+            };
+            let socket = if holder == PlayerId(0) {
+                &mut back
+            } else {
+                &mut other
+            };
+            send_test_message(
+                socket,
+                &ClientMessage::Action {
+                    action: GameAction::PassPriority,
+                },
+                false,
+            )
+            .await;
+            while handle.lock().await.state_revision == revision {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(handle);
+
+            // The fault clears: the sweep's retry ends the match with no result.
+            app.game_db
+                .clear_terminal_conflict(&key_for_retry)
+                .expect("clear the terminal conflict");
+            // A tick skips a table whose session a transition still holds,
+            // as the action just sent may; the next tick takes it.
+            while app.sessions.lock().await.contains_game(&game_code) {
+                sweep_tables_at(&app, Instant::now()).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            for seat in [&mut back, &mut other] {
+                let display = terminal_display(seat).await;
+                assert_eq!(display.winner, None);
+                assert_eq!(display.reason, SettledBy::EventEnded.reason());
+            }
+            assert!(!app.sessions.lock().await.contains_game(&game_code));
+            assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+        })
+        .await;
+        server.abort();
+        result.expect("a failed expiry must leave the match playable, then retire it");
+    }
+
+    /// The same database opened by a fresh process: new managers, a new
+    /// broker with no tournaments, and the production startup restore.
+    async fn restart_over(app: &AppState, temp_dir: &tempfile::TempDir) -> AppState {
+        restart_with(app, temp_dir, StartupLoad::Reads).await
+    }
+
+    /// Whether startup's read of the active sessions succeeds.
+    #[derive(Clone, Copy)]
+    enum StartupLoad {
+        Reads,
+        FailsOnce,
+    }
+
+    /// A restart over `app`'s game database: a fresh process state on the same
+    /// file, then the production startup restore and its retirement of the
+    /// restored hosted tables.
+    async fn restart_with(
+        app: &AppState,
+        temp_dir: &tempfile::TempDir,
+        load: StartupLoad,
+    ) -> AppState {
+        let restarted = AppState {
+            sessions: Arc::new(Mutex::new(SessionManager::new())),
+            draft_sessions: Arc::new(Mutex::new(DraftSessionManager::new())),
+            tournament_hosting: Arc::new(Mutex::new(server_core::TournamentHostingManager::new())),
+            connections: Arc::new(Mutex::new(HashMap::new())),
+            lobby: Arc::new(Mutex::new(Broker::new())),
+            lobby_subscribers: Arc::new(Mutex::new(Vec::new())),
+            player_count: Arc::new(AtomicU32::new(0)),
+            game_db: Arc::new(
+                persistence::GameDb::open(
+                    &temp_dir.path().join("games.db"),
+                    persistence::SessionRetention::Multiplayer,
+                )
+                .expect("reopen the game database"),
+            ),
+            draft_spectators: Arc::new(Mutex::new(HashMap::new())),
+            game_spectators: Arc::new(Mutex::new(HashMap::new())),
+            ..app.clone()
+        };
+        if let StartupLoad::FailsOnce = load {
+            restarted.game_db.fail_next_active_loads(1);
+        }
+        restore_full_sessions(
+            &restarted.sessions,
+            &restarted.lobby,
+            &restarted.game_db,
+            &restarted.db,
+            &restarted.combos,
+            &restarted.context,
+            &restarted.draft_sessions,
+            &restarted.tournament_hosting,
+            &restarted.connections,
+            &restarted.game_spectators,
+            &restarted.draft_spectators,
+            &restarted.lobby_subscribers,
+        )
+        .await;
+        retire_restored_hosted_tables(
+            &restarted.sessions,
+            &restarted.connections,
+            &restarted.game_spectators,
+            &restarted.lobby,
+            &restarted.lobby_subscribers,
+            &restarted.tournament_hosting,
+            &restarted.game_db,
+        )
+        .await;
+        restarted
+    }
+
+    /// A restart ends every hosted table with no result, whatever point its
+    /// event had reached. Round one is hosted as two tables and the event
+    /// expires: the first table retires, the second's terminal cannot be
+    /// written. A restart whose read of the active sessions fails exposes
+    /// nothing; the next restart binds the second table again with no event
+    /// behind it, keeps it while its terminal still cannot be written, and
+    /// retires it with no result once it can. An ordinary game restored
+    /// alongside it goes on untouched.
+    #[tokio::test]
+    async fn a_restart_ends_each_hosted_table_with_no_result() {
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let before = tokio::time::timeout(Duration::from_secs(25), async {
+            let seeded = seed_event_awaiting_last_deck(&app, code, &deck, 4).await;
+            let mut actor = connect_and_hello(url.clone()).await;
+            acked_view(
+                &mut actor,
+                ClientMessage::SubmitTournamentDeck {
+                    code: code.to_string(),
+                    player_token: seeded.tokens[&seeded.last].clone(),
+                    deck: deck.clone(),
+                    request_id: Some(TournamentRequestId(1)),
+                },
+                TournamentRequestId(1),
+            )
+            .await;
+            let mut tables = Vec::new();
+            for pairing_id in &seeded.round_one {
+                let game_code = hosted_game_code(&app, code, *pairing_id)
+                    .await
+                    .expect("hosted");
+                let session = lock_session(&app.sessions, &game_code)
+                    .await
+                    .expect("session");
+                tables.push((
+                    *pairing_id,
+                    session.full_runtime.as_ref().expect("runtime").key.clone(),
+                    session.player_tokens[0].clone(),
+                ));
+            }
+            let [first, second]: [_; 2] = tables.try_into().expect("two tables");
+
+            // An ordinary game, which a restart must restore as it was.
+            let mut host = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut host,
+                &ClientMessage::CreateGame { deck: deck.clone() },
+                false,
+            )
+            .await;
+            let room = loop {
+                match recv_server_message(&mut host).await {
+                    ServerMessage::GameCreated { game_code, .. } => break game_code,
+                    ServerMessage::Error { message, .. } => panic!("create refused: {message}"),
+                    _ => continue,
+                }
+            };
+            while !app
+                .game_db
+                .load_active_full_sessions()
+                .unwrap()
+                .iter()
+                .any(|row| row.key.game_code == room)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // The expiry retires the first table; the second's terminal
+            // cannot be written.
+            app.game_db
+                .plant_terminal_conflict(&second.1)
+                .expect("plant the terminal conflict");
+            expire_events(&app).await;
+            assert_eq!(
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments()
+                    .get(code)
+                    .expect("kept")
+                    .status,
+                TournamentStatus::Abandoned,
+                "reach guard: the event expired"
+            );
+            assert_eq!(
+                app.game_db
+                    .load_active_full_key(&first.1.game_code)
+                    .unwrap(),
+                None,
+                "reach guard: the first retirement landed"
+            );
+            assert_eq!(
+                app.game_db
+                    .load_active_full_key(&second.1.game_code)
+                    .unwrap(),
+                Some(second.1.clone()),
+                "reach guard: the second retirement did not"
+            );
+            (second, room)
+        })
+        .await
+        .expect("the expiry must run");
+        server.abort();
+        let ((pairing_id, key, token0), room) = before;
+        let game_code = key.game_code.clone();
+
+        // A restart that cannot read the active sessions exposes nothing, and
+        // leaves the generation as it was.
+        let failed = restart_with(&app, &temp_dir, StartupLoad::FailsOnce).await;
+        assert!(!failed.sessions.lock().await.contains_game(&game_code));
+        assert!(!failed.sessions.lock().await.contains_game(&room));
+        assert!(failed.tournament_hosting.lock().await.tables().is_empty());
+        assert_eq!(
+            failed.game_db.load_active_full_key(&game_code).unwrap(),
+            Some(key.clone())
+        );
+        drop(failed);
+
+        // The next restart, before any retry.
+        let app = restart_over(&app, &temp_dir).await;
+        let room_key = {
+            let mgr = app.sessions.lock().await;
+            assert!(
+                mgr.contains_game(&game_code),
+                "the hosted table is restored for its retirement"
+            );
+            let room_key = mgr
+                .try_session(&room)
+                .expect("the ordinary game is restored")
+                .full_runtime
+                .as_ref()
+                .expect("runtime")
+                .key
+                .clone();
+            room_key
+        };
+        {
+            let hosting = app.tournament_hosting.lock().await;
+            assert_eq!(
+                hosting.tournament_for_session(&key),
+                Some((code.to_string(), pairing_id)),
+                "the hosted table is bound again for its retirement"
+            );
+            assert_eq!(hosting.tournament_for_session(&room_key), None);
+        }
+
+        // While the terminal still cannot be written, the retry keeps it.
+        sweep_tables_at(&app, Instant::now()).await;
+        assert!(app.sessions.lock().await.contains_game(&game_code));
+        assert_eq!(
+            app.game_db.load_active_full_key(&game_code).unwrap(),
+            Some(key.clone())
+        );
+
+        // Once it can be, the same generation retires with no result.
+        app.game_db
+            .clear_terminal_conflict(&key)
+            .expect("clear the terminal conflict");
+        tokio::time::timeout(Duration::from_secs(25), async {
+            while app.sessions.lock().await.contains_game(&game_code) {
+                sweep_tables_at(&app, Instant::now()).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the retry retires the table");
+        assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+        assert_eq!(
+            app.tournament_hosting
+                .lock()
+                .await
+                .tournament_for_session(&key),
+            None
+        );
+        let delivery = app
+            .game_db
+            .bootstrap_terminal_delivery(&server_core::protocol::TerminalBootstrapRequest {
+                key,
+                player_token: token0,
+                request_id: "after-restart".to_string(),
+            })
+            .expect("read the stored result")
+            .expect("the generation has a terminal");
+        assert_eq!(delivery.display.winner, None);
+        assert_eq!(delivery.display.reason, SettledBy::EventEnded.reason());
+
+        // The ordinary game is untouched.
+        assert!(app.sessions.lock().await.contains_game(&room));
+        assert_eq!(
+            app.game_db.load_active_full_key(&room).unwrap(),
+            Some(room_key)
+        );
+    }
+
+    /// Where an unwritten forfeit's retirement is retried from.
+    #[derive(Clone, Copy)]
+    enum ForfeitRetry {
+        SameProcess,
+        /// The terminal still cannot be written at startup.
+        AfterRestart,
+        /// The fault has cleared before startup.
+        AfterHealthyRestart,
+    }
+
+    /// A disconnect forfeit whose terminal cannot be written leaves its match
+    /// over in memory. When the event then expires, the table stays bound, so
+    /// the hosted sweep keeps retrying; once the terminal can be written, the
+    /// match ends with no result and the table is retired for good.
+    #[tokio::test]
+    async fn an_unwritten_forfeit_is_retired_once_its_expired_event_can_be() {
+        unwritten_forfeit_is_retired_with_no_result(ForfeitRetry::SameProcess).await;
+    }
+
+    /// The same, but a graceful shutdown saves the forfeited match, over, and
+    /// the server restarts before the terminal can be written. Startup does not
+    /// commit the forfeit's winner: once the terminal can be written, the table
+    /// ends with no result, as in the same process. A finished ordinary game
+    /// saved by the same shutdown keeps its own winner.
+    #[tokio::test]
+    async fn a_restart_does_not_publish_an_unwritten_forfeits_winner() {
+        unwritten_forfeit_is_retired_with_no_result(ForfeitRetry::AfterRestart).await;
+    }
+
+    /// The same, but the terminal can be written again by the time the server
+    /// restarts: the startup retirement itself ends the table with no result,
+    /// never the saved forfeit's winner, before the server serves.
+    #[tokio::test]
+    async fn a_healthy_restart_does_not_publish_an_unwritten_forfeits_winner() {
+        unwritten_forfeit_is_retired_with_no_result(ForfeitRetry::AfterHealthyRestart).await;
+    }
+
+    async fn unwritten_forfeit_is_retired_with_no_result(retry: ForfeitRetry) {
+        use engine::types::game_state::WaitingFor;
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let leaver = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let mut stayer = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+            let key = lock_session(&app.sessions, &game_code)
+                .await
+                .expect("session")
+                .full_runtime
+                .as_ref()
+                .expect("runtime")
+                .key
+                .clone();
+            leave_table(&app, &game_code, leaver, PlayerId(0)).await;
+            backdate_absence(
+                &app,
+                &game_code,
+                PlayerId(0),
+                Duration::from_secs(300),
+                Duration::from_secs(120),
+            )
+            .await;
+
+            // The forfeit is applied, but its terminal cannot be written.
+            app.game_db
+                .plant_terminal_conflict(&key)
+                .expect("plant the terminal conflict");
+            sweep_tables_at(&app, Instant::now()).await;
+            assert!(
+                matches!(
+                    lock_session(&app.sessions, &game_code)
+                        .await
+                        .expect("the game stays")
+                        .state
+                        .waiting_for,
+                    WaitingFor::GameOver { .. }
+                ),
+                "reach guard: the forfeit ended the match in memory"
+            );
+
+            expire_events(&app).await;
+            assert_eq!(
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments()
+                    .get(code)
+                    .expect("kept")
+                    .status,
+                TournamentStatus::Abandoned,
+                "reach guard: the event expired"
+            );
+            assert!(app.sessions.lock().await.contains_game(&game_code));
+            assert_eq!(
+                app.game_db.load_active_full_key(&game_code).unwrap(),
+                Some(key.clone())
+            );
+            assert_eq!(
+                hosted_game_code(&app, code, event.pairing_id).await,
+                Some(game_code.clone()),
+                "the table stays bound for the sweep to retry"
+            );
+
+            match retry {
+                ForfeitRetry::SameProcess => {
+                    app.game_db
+                        .clear_terminal_conflict(&key)
+                        .expect("clear the terminal conflict");
+                    sweep_tables_at(&app, Instant::now()).await;
+                    let display = terminal_display(&mut stayer).await;
+                    assert_eq!(display.winner, None);
+                    assert_eq!(display.reason, SettledBy::EventEnded.reason());
+                    assert!(!app.sessions.lock().await.contains_game(&game_code));
+                    assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+                    assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+                    let view = get_tournament_view(&mut event.actor, code).await;
+                    assert_eq!(view.pairings[0].outcome, None);
+                }
+                ForfeitRetry::AfterRestart | ForfeitRetry::AfterHealthyRestart => {
+                    let healthy = matches!(retry, ForfeitRetry::AfterHealthyRestart);
+                    let stayer_token = lock_session(&app.sessions, &game_code)
+                        .await
+                        .expect("session")
+                        .player_tokens[1]
+                        .clone();
+
+                    // A finished ordinary game, saved by the same shutdown.
+                    let mut host = connect_and_hello(url.clone()).await;
+                    send_test_message(
+                        &mut host,
+                        &ClientMessage::CreateGame { deck: deck.clone() },
+                        false,
+                    )
+                    .await;
+                    let room = loop {
+                        match recv_server_message(&mut host).await {
+                            ServerMessage::GameCreated { game_code, .. } => break game_code,
+                            ServerMessage::Error { message, .. } => {
+                                panic!("create refused: {message}")
+                            }
+                            _ => continue,
+                        }
+                    };
+                    let (room_key, room_token) = {
+                        let mut session = lock_session(&app.sessions, &room).await.expect("room");
+                        session.state.waiting_for = WaitingFor::GameOver {
+                            winner: Some(PlayerId(0)),
+                        };
+                        session.advance_state_revision();
+                        (
+                            session.full_runtime.as_ref().expect("runtime").key.clone(),
+                            session.player_tokens[0].clone(),
+                        )
+                    };
+
+                    server.abort();
+                    let saved = flush_sessions_on_shutdown(
+                        &app.context.game_executor,
+                        &app.sessions,
+                        &fifo_scheduler::FifoScheduler::over(
+                            &app.draft_sessions,
+                            &app.game_db,
+                            &app.connections,
+                            &app.draft_spectators,
+                            &app.lobby,
+                            &app.lobby_subscribers,
+                        ),
+                    )
+                    .await;
+                    assert!(
+                        saved.contains(&game_code) && saved.contains(&room),
+                        "reach guard: the shutdown saved both finished matches"
+                    );
+
+                    if healthy {
+                        app.game_db
+                            .clear_terminal_conflict(&key)
+                            .expect("clear the terminal conflict");
+                    }
+                    let app = restart_over(&app, &temp_dir).await;
+                    if healthy {
+                        // The startup retirement, before the server serves,
+                        // ended the table.
+                        assert!(!app.sessions.lock().await.contains_game(&game_code));
+                        assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+                    } else {
+                        // Startup cannot write the terminal yet: the table is
+                        // kept, bound, and nothing is committed for it.
+                        assert!(app.sessions.lock().await.contains_game(&game_code));
+                        assert_eq!(
+                            app.game_db.load_active_full_key(&game_code).unwrap(),
+                            Some(key.clone())
+                        );
+                        app.game_db
+                            .clear_terminal_conflict(&key)
+                            .expect("clear the terminal conflict");
+                        while app.sessions.lock().await.contains_game(&game_code) {
+                            sweep_tables_at(&app, Instant::now()).await;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                    let delivery = app
+                        .game_db
+                        .bootstrap_terminal_delivery(
+                            &server_core::protocol::TerminalBootstrapRequest {
+                                key: key.clone(),
+                                player_token: stayer_token,
+                                request_id: "stayer-after-restart".to_string(),
+                            },
+                        )
+                        .expect("read the stored result")
+                        .expect("the generation has a terminal");
+                    assert_eq!(delivery.display.winner, None);
+                    assert_eq!(delivery.display.reason, SettledBy::EventEnded.reason());
+                    assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+
+                    // The ordinary game kept its own result.
+                    assert!(!app.sessions.lock().await.contains_game(&room));
+                    let delivery = app
+                        .game_db
+                        .bootstrap_terminal_delivery(
+                            &server_core::protocol::TerminalBootstrapRequest {
+                                key: room_key,
+                                player_token: room_token,
+                                request_id: "room-after-restart".to_string(),
+                            },
+                        )
+                        .expect("read the stored result")
+                        .expect("the ordinary game has a terminal");
+                    assert_eq!(delivery.display.winner, Some(PlayerId(0)));
+                    assert_eq!(delivery.display.reason, "Game ended");
+                }
+            }
+        })
+        .await;
+        server.abort();
+        result.expect("an unwritten forfeit must not freeze an expired table");
+    }
+
+    /// A game action or a game concession that ends a match commits its
+    /// terminal, but none of its deliveries can be read back: the committed
+    /// terminal still retires the exact session with its routes, and an
+    /// entrant who returns reads the stored result.
+    #[tokio::test]
+    async fn a_committed_game_end_with_no_readable_delivery_still_retires_the_table() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let ends = [
+                (
+                    "ACTION",
+                    ClientMessage::Action {
+                        action: GameAction::Concede {
+                            player_id: PlayerId(1),
+                        },
+                    },
+                ),
+                ("GAME", ClientMessage::Concede),
+            ];
+            for (code, end) in ends {
+                let mut event = host_one_pairing(&app, &url, code, &deck).await;
+                let game_code = hosted_game_code(&app, code, event.pairing_id)
+                    .await
+                    .expect("hosted");
+                let mut seats = Vec::new();
+                for key in &event.players {
+                    seats.push(claim_and_attach(&app, &url, code, &event, key).await);
+                }
+                play_opening_decisions(&app, &game_code, &mut seats).await;
+                let (key, token0) = {
+                    let mut session = lock_session(&app.sessions, &game_code)
+                        .await
+                        .expect("session");
+                    // Seat 0 has taken the first game of the best-of-three, so
+                    // the game seat 1 concedes ends the match.
+                    session.state.match_score.p0_wins = 1;
+                    (
+                        session.full_runtime.as_ref().expect("runtime").key.clone(),
+                        session.player_tokens[0].clone(),
+                    )
+                };
+
+                app.game_db.fail_next_delivery_reads(usize::MAX);
+                send_test_message(&mut seats[1], &end, false).await;
+                while app.sessions.lock().await.contains_game(&game_code) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                app.game_db.fail_next_delivery_reads(0);
+                assert!(
+                    !app.connections.lock().await.contains_key(&game_code),
+                    "{code}: the routes retire with the session"
+                );
+                assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+                assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+                let view = get_tournament_view(&mut event.actor, code).await;
+                assert_eq!(
+                    view.pairings[0].outcome,
+                    decisive(&event.players[0], &event.players[1], 0),
+                    "{code}: the pairing is settled once"
+                );
+
+                let mut back = connect_and_hello(url.clone()).await;
+                send_test_message(
+                    &mut back,
+                    &ClientMessage::BootstrapTerminalDelivery {
+                        request: server_core::protocol::TerminalBootstrapRequest {
+                            key,
+                            player_token: token0,
+                            request_id: format!("{code}-return"),
+                        },
+                    },
+                    false,
+                )
+                .await;
+                match recv_server_message(&mut back).await {
+                    ServerMessage::TerminalBootstrapResult {
+                        delivery: Some(delivery),
+                    } => assert_eq!(delivery.display.winner, Some(PlayerId(0)), "{code}"),
+                    other => panic!("{code}: expected the stored result, got {other:?}"),
+                }
+            }
+        })
+        .await;
+        server.abort();
+        result.expect("a committed terminal must retire its table");
+    }
+
+    /// When an event expires with a table still in play, the table's exact Full
+    /// generation is retired: the entrant at it is told the game is over, and
+    /// neither their return nor a restart from the same database brings it
+    /// back.
+    #[tokio::test]
+    async fn an_expired_event_retires_its_live_table_for_good() {
+        use lobby_broker::tournament::TournamentStatus;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut seat = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let (key, token) = {
+                let session = lock_session(&app.sessions, &game_code)
+                    .await
+                    .expect("session");
+                let key = session.full_runtime.as_ref().expect("runtime").key.clone();
+                (key, session.player_tokens[0].clone())
+            };
+
+            expire_events(&app).await;
+            assert_eq!(
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments()
+                    .get(code)
+                    .expect("kept")
+                    .status,
+                TournamentStatus::Abandoned,
+                "reach guard: the event expired"
+            );
+
+            assert_eq!(terminal_display(&mut seat).await.winner, None);
+            assert!(!app.sessions.lock().await.contains_game(&game_code));
+            assert_eq!(app.game_db.load_active_full_key(&game_code).unwrap(), None);
+            assert!(
+                app.game_db
+                    .load_active_full_sessions()
+                    .unwrap()
+                    .iter()
+                    .all(|restored| restored.key != key),
+                "a restart must not restore the table"
+            );
+            let mut back = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut back,
+                &ClientMessage::Reconnect {
+                    game_code: game_code.clone(),
+                    player_token: token,
+                    full_key: key,
+                },
+                false,
+            )
+            .await;
+            match recv_server_message(&mut back).await {
+                ServerMessage::Error { .. } => {}
+                other => panic!("an expired table must not reattach: {other:?}"),
+            }
+        })
+        .await;
+        server.abort();
+        result.expect("an expired event's table must stay retired");
+    }
+
+    /// Both entrants attached and both are gone. If the second left before the
+    /// first one's grace ran out, nobody had won: no result, and the pairing is
+    /// queued for a fresh table. If they left only afterwards, the win was
+    /// already theirs.
+    #[tokio::test]
+    async fn two_departures_are_judged_by_when_the_second_one_left() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            // The first entrant left 300s ago with 120s of grace.
+            for (code, second_left_ago, second_wins) in
+                [("EARLY", 200, false), ("LATER", 170, true)]
+            {
+                let mut event = host_one_pairing(&app, &url, code, &deck).await;
+                let game_code = hosted_game_code(&app, code, event.pairing_id)
+                    .await
+                    .expect("hosted");
+                let first = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+                let second = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+                leave_table(&app, &game_code, first, PlayerId(0)).await;
+                leave_table(&app, &game_code, second, PlayerId(1)).await;
+                for (seat, left_ago) in [(0, 300), (1, second_left_ago)] {
+                    backdate_absence(
+                        &app,
+                        &game_code,
+                        PlayerId(seat),
+                        Duration::from_secs(left_ago),
+                        Duration::from_secs(120),
+                    )
+                    .await;
+                }
+                sweep_tables_at(&app, Instant::now()).await;
+
+                let view = get_tournament_view(&mut event.actor, code).await;
+                let expected = second_wins
+                    .then(|| decisive(&event.players[1], &event.players[0], 0))
+                    .flatten();
+                assert_eq!(view.pairings[0].outcome, expected, "{code}");
+                assert!(!app.sessions.lock().await.contains_game(&game_code));
+                assert_eq!(
+                    app.tournament_hosting
+                        .lock()
+                        .await
+                        .pending_rehost_tournaments()
+                        .iter()
+                        .any(|pending| pending == code),
+                    !second_wins,
+                    "{code}"
+                );
+            }
+        })
+        .await;
+        server.abort();
+        result.expect("a deserted table must be judged by its departures");
+    }
+
+    /// A forfeit the sweep cannot finish is finished later, never lost: a
+    /// busy session and a failed terminal commit each leave the table standing,
+    /// and the next sweep records the result.
+    #[tokio::test]
+    async fn an_interrupted_forfeit_is_finished_by_a_later_sweep() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let leaver = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let mut stayer = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+            leave_table(&app, &game_code, leaver, PlayerId(0)).await;
+            backdate_absence(
+                &app,
+                &game_code,
+                PlayerId(0),
+                Duration::from_secs(300),
+                Duration::from_secs(120),
+            )
+            .await;
+
+            let busy = lock_session(&app.sessions, &game_code)
+                .await
+                .expect("session");
+            let key = busy.full_runtime.as_ref().expect("runtime").key.clone();
+            sweep_tables_at(&app, Instant::now()).await;
+            assert!(app.sessions.lock().await.contains_game(&game_code));
+            drop(busy);
+
+            app.game_db.plant_terminal_conflict(&key).expect("fault");
+            sweep_tables_at(&app, Instant::now()).await;
+            assert!(app.sessions.lock().await.contains_game(&game_code));
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(view.pairings[0].outcome, None);
+
+            app.game_db.clear_terminal_conflict(&key).expect("recover");
+            sweep_tables_at(&app, Instant::now()).await;
+            assert_eq!(
+                terminal_display(&mut stayer).await.winner,
+                Some(PlayerId(1))
+            );
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[1], &event.players[0], 0)
+            );
+            assert_eq!(app.sessions.lock().await.game_count(), 0);
+        })
+        .await;
+        server.abort();
+        result.expect("an interrupted forfeit must still be recorded");
+    }
+
+    /// Another path ended the match and committed its terminal, but stopped
+    /// before reporting it. The sweep reports that result and passes on the
+    /// terminal already stored, rather than writing its own.
+    #[tokio::test]
+    async fn a_finished_match_left_unreported_is_reported_by_the_sweep() {
+        use engine::types::match_config::MatchForfeitCause;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            let mut winner = claim_and_attach(&app, &url, code, &event, &event.players[0]).await;
+            let artifact = {
+                let mut session = lock_session(&app.sessions, &game_code)
+                    .await
+                    .expect("session");
+                session
+                    .forfeit_match(PlayerId(1), MatchForfeitCause::MatchConcede)
+                    .expect("concession");
+                terminal_artifact(&session, Some(PlayerId(0)), "Already stored".into(), None)
+                    .expect("artifact")
+            };
+            prepare_full_terminal(&app.game_db, artifact)
+                .await
+                .expect("commit");
+
+            sweep_tables_at(&app, Instant::now()).await;
+
+            let display = terminal_display(&mut winner).await;
+            assert_eq!(display.winner, Some(PlayerId(0)));
+            assert_eq!(display.reason, "Already stored");
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                decisive(&event.players[0], &event.players[1], 0)
+            );
+            assert_eq!(app.sessions.lock().await.game_count(), 0);
+        })
+        .await;
+        server.abort();
+        result.expect("a finished match must be reported");
+    }
+
+    /// A contest decides the match, but its terminal commit is refused with the
+    /// Full key no longer active and no terminal stored for it. The room is
+    /// retired, and the tournament is handed only what the store holds: no
+    /// result, and one rehost of the pairing.
+    #[tokio::test]
+    async fn a_contest_win_whose_lifetime_ended_with_no_terminal_is_rehosted() {
+        use engine::types::contest::{ContestConfig, ContestKind, ContestState};
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let event = host_one_pairing(&app, &url, code, &deck).await;
+            let game_code = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+            {
+                let mut session = lock_session(&app.sessions, &game_code)
+                    .await
+                    .expect("session");
+                let config = ContestConfig {
+                    countdown_ms: 1,
+                    inactivity_timeout_ms: 400,
+                    reconnect_grace_ms: 5_000,
+                    settle_window_ms: 0,
+                    max_active_ms: 60_000,
+                };
+                session.contest.policy.config = config;
+                session.state.match_score.p0_wins = 1;
+                session.state.players[1].life = 0;
+                session.state.waiting_for =
+                    engine::types::game_state::WaitingFor::PhysicalContest {
+                        contest: Box::new(ContestState::new(
+                            1,
+                            ContestKind::Staring,
+                            PlayerId(0),
+                            PlayerId(1),
+                            config,
+                        )),
+                        source_id: engine::types::identifiers::ObjectId(1),
+                    };
+                app.game_db
+                    .retire_full_key_for_test(&session.full_runtime.as_ref().unwrap().key)
+                    .expect("fault");
+            }
+            ensure_contest_driver(
+                &app.context.game_executor,
+                &app.sessions,
+                &app.connections,
+                &app.draft_sessions,
+                &app.game_db,
+                &app.game_spectators,
+                &app.lobby,
+                &app.lobby_subscribers,
+                &app.tournament_hosting,
+                &app.draft_spectators,
+                &app.db,
+                &app.combos,
+                &game_code,
+            )
+            .await;
+            while app.sessions.lock().await.contains_game(&game_code)
+                || hosted_game_code(&app, code, event.pairing_id)
+                    .await
+                    .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments()
+                    .get(code)
+                    .unwrap()
+                    .pairings[0]
+                    .outcome,
+                None,
+                "no result the store does not hold"
+            );
+            assert_eq!(
+                app.tournament_hosting
+                    .lock()
+                    .await
+                    .pending_rehost_tournaments(),
+                vec![code.to_string()],
+                "one rehost"
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("a contest win with no stored terminal is rehosted");
+    }
+
+    /// One event readies more pairings than one batch holds. All are hosted
+    /// while tournaments have room, and never more than half the game ceiling,
+    /// so ordinary rooms can still open.
+    #[tokio::test]
+    async fn a_large_round_is_hosted_in_batches_within_its_share() {
+        const PAIRINGS: usize = TOURNAMENT_SPAWN_BATCH + 2;
+        for (max_games, hosted) in [(100, PAIRINGS), (2 * PAIRINGS - 2, PAIRINGS - 1), (4, 2)] {
+            let (db, deck) = hosted_tournament_deck_fixture();
+            let mut context = ServerContext {
+                hosted_match_spawning: true,
+                ..ServerContext::default()
+            };
+            context.limits.max_games = max_games;
+            let (url, server, _temp_dir, app) = crate::issue_4548_full_create_tests::spawn_server(
+                ServerMode::Full,
+                draft_pools::DraftPools::default(),
+                Arc::new(db),
+                context,
+            )
+            .await;
+            let code = "TOURNEY";
+            let seeded = seed_event_awaiting_last_deck(&app, code, &deck, 2 * PAIRINGS).await;
+            let result = tokio::time::timeout(Duration::from_secs(40), async {
+                let mut actor = connect_and_hello(url).await;
+                acked_view(
+                    &mut actor,
+                    ClientMessage::SubmitTournamentDeck {
+                        code: code.to_string(),
+                        player_token: seeded.tokens[&seeded.last].clone(),
+                        deck: deck.clone(),
+                        request_id: Some(TournamentRequestId(1)),
+                    },
+                    TournamentRequestId(1),
+                )
+                .await;
+                let view = get_tournament_view(&mut actor, code).await;
+                let with_tables = view
+                    .pairings
+                    .iter()
+                    .filter(|pairing| pairing.game_code.is_some())
+                    .count();
+                assert_eq!(with_tables, hosted, "ceiling {max_games}");
+                assert_eq!(app.sessions.lock().await.game_count(), hosted);
+
+                // Pairings without a table wait for the worker, which gives
+                // the next one a slot as soon as a table closes.
+                let waiting = app
+                    .tournament_hosting
+                    .lock()
+                    .await
+                    .pending_rehost_tournaments();
+                assert_eq!(!waiting.is_empty(), hosted < PAIRINGS);
+                if hosted < PAIRINGS {
+                    let closing = view
+                        .pairings
+                        .iter()
+                        .find(|pairing| pairing.game_code.is_some())
+                        .expect("a hosted pairing");
+                    app.lobby
+                        .lock()
+                        .await
+                        .tournaments_mut()
+                        .drop_player(code, &closing.players[0].player_key, &SysEnv)
+                        .expect("drop");
+                    let before: HashSet<_> =
+                        app.sessions.lock().await.game_codes().cloned().collect();
+                    let reaper = spawn_reaper(&app);
+                    loop {
+                        let games: HashSet<_> =
+                            app.sessions.lock().await.game_codes().cloned().collect();
+                        if games.len() == hosted && games != before {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    reaper.abort();
+                }
+            })
+            .await;
+            server.abort();
+            result.expect("a large round must be hosted");
+        }
+    }
+
+    /// An ordinary room takes the last game slot while a hosted spawn waits for
+    /// the CPU. The pairing keeps its place and the worker hosts it once the
+    /// room closes. A pairing with an illegal deck is not retried.
+    #[tokio::test]
+    async fn a_pairing_that_loses_its_slot_mid_spawn_waits_for_the_worker() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let mut context = ServerContext {
+            hosted_match_spawning: true,
+            game_executor: game_executor::GameExecutor::new(std::num::NonZeroUsize::MIN),
+            ..ServerContext::default()
+        };
+        context.limits.max_games = 1;
+        let (_url, server, _temp_dir, app) = crate::issue_4548_full_create_tests::spawn_server(
+            ServerMode::Full,
+            draft_pools::DraftPools::default(),
+            Arc::new(db),
+            context,
+        )
+        .await;
+        let code = "TOURNEY";
+        let seeded = seed_event_awaiting_last_deck(&app, code, &deck, 2).await;
+        let pairing_id = seeded.round_one[0];
+        let submit = |deck: DeckData| {
+            let (app, last) = (app.clone(), seeded.last.clone());
+            async move {
+                app.lobby
+                    .lock()
+                    .await
+                    .tournaments_mut()
+                    .submit_deck(code, &last, deck, &SysEnv)
+                    .expect("deck");
+            }
+        };
+        let spawn = |source: TournamentSpawnSource| {
+            let app = app.clone();
+            async move {
+                maybe_spawn_tournament_matches(
+                    code,
+                    source,
+                    &app.lobby,
+                    &app.lobby_subscribers,
+                    &app.sessions,
+                    &app.db,
+                    &app.combos,
+                    &app.tournament_hosting,
+                    &app.context.game_executor,
+                    &app.game_db,
+                    app.context.limits.max_games,
+                )
+                .await;
+            }
+        };
+        let queued = || async {
+            app.tournament_hosting
+                .lock()
+                .await
+                .pending_rehost_tournaments()
+        };
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut illegal = deck.clone();
+            illegal.main_deck.truncate(1);
+            submit(illegal).await;
+            spawn(TournamentSpawnSource::AcceptedAction).await;
+            assert_eq!(hosted_game_code(&app, code, pairing_id).await, None);
+            assert!(
+                queued().await.is_empty(),
+                "unplayable decks are not retried"
+            );
+
+            submit(deck.clone()).await;
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let executor = app.context.game_executor.clone();
+            let busy = tokio::spawn(async move { executor.run(move || held.recv()).await });
+            tokio::task::yield_now().await;
+            let spawning = tokio::spawn(spawn(TournamentSpawnSource::AcceptedAction));
+            // The spawn holds the lobby from its slot count until its games
+            // exist, so a held lobby means it is waiting for the CPU.
+            while app.lobby.try_lock().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            let (room, _) = app.sessions.lock().await.create_game(
+                engine::game::deck_loading::PlayerDeckPayload::default(),
+                None,
+            );
+            release.send(()).expect("the executor is waiting");
+            busy.await.expect("busy").expect("released");
+            spawning.await.expect("spawn");
+            assert_eq!(hosted_game_code(&app, code, pairing_id).await, None);
+            assert_eq!(app.sessions.lock().await.game_count(), 1);
+            assert_eq!(queued().await, [code]);
+
+            app.sessions.lock().await.remove_game(&room);
+            spawn(TournamentSpawnSource::PendingRehost).await;
+            assert!(hosted_game_code(&app, code, pairing_id).await.is_some());
+            assert!(queued().await.is_empty());
+        })
+        .await;
+        server.abort();
+        result.expect("a pairing must not lose its place");
+    }
+
+    /// Nobody attaches: the table stands for its whole claim window, then its
+    /// slot is freed with no result and no background re-host. The first
+    /// entrant to turn up gets a fresh table in the same claim.
+    #[tokio::test]
+    async fn an_unclaimed_table_is_reclaimed_until_an_entrant_turns_up() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut observer = connect_and_hello(url.clone()).await;
+            send_test_message(&mut observer, &ClientMessage::SubscribeLobby, false).await;
+            frames_until_barrier(&mut observer).await;
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let update = last_tournament_update(&mut observer).await;
+            assert!(update.pairings[0].game_code.is_some());
+            let first = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("hosted");
+
+            sweep_tables_at(&app, Instant::now()).await;
+            assert!(app.sessions.lock().await.contains_game(&first));
+
+            sweep_tables_at(
+                &app,
+                Instant::now() + server_core::UNCLAIMED_TABLE_TTL + Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(app.sessions.lock().await.game_count(), 0);
+            assert_eq!(app.game_db.load_active_full_key(&first).unwrap(), None);
+            assert!(
+                app.tournament_hosting
+                    .lock()
+                    .await
+                    .pending_rehost_tournaments()
+                    .is_empty(),
+                "the background re-host must not refill the slot"
+            );
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(view.pairings[0].outcome, None, "a no-show is not a loss");
+            assert_eq!(view.pairings[0].game_code, None);
+            let update = last_tournament_update(&mut observer).await;
+            assert_eq!(update.pairings[0].game_code, None);
+
+            send_test_message(
+                &mut event.actor,
+                &claim_frame(code, &event.seeded.tokens[&event.players[0]], 2),
+                false,
+            )
+            .await;
+            let reply = recv_server_message(&mut event.actor).await;
+            let second = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("the claim re-hosts the pairing");
+            assert_ne!(second, first);
+            expect_grant(reply, 2, code, event.pairing_id, &second);
+            assert_eq!(app.sessions.lock().await.game_count(), 1);
+        })
+        .await;
+        server.abort();
+        result.expect("an unclaimed table must free its slot");
+    }
+
+    /// An event whose tables nobody sits at cannot take the hosted share back
+    /// through claims alone, and another event's ready pairing gets a table:
+    /// on a server whose hosted share is two tables, one event's two tables
+    /// stand unattended while a second event waits, and once they are
+    /// reclaimed, claims for both of its pairings from one connection reopen
+    /// only one, while the waiting event is hosted. The reopened table waits
+    /// only the short reopen window, and the event reopens one table at a time
+    /// after that, never more.
+    #[tokio::test]
+    async fn claims_alone_cannot_keep_an_unattended_event_on_the_hosted_share() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let mut context = ServerContext {
+            hosted_match_spawning: true,
+            ..ServerContext::default()
+        };
+        context.limits.max_games = 4;
+        let (url, server, _temp_dir, app) = crate::issue_4548_full_create_tests::spawn_server(
+            ServerMode::Full,
+            draft_pools::DraftPools::default(),
+            Arc::new(db),
+            context,
+        )
+        .await;
+        let (idle, waiting) = ("IDLE", "WAITING");
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            let idle_event = seed_event_awaiting_last_deck(&app, idle, &deck, 4).await;
+            let waiting_event = seed_event_awaiting_last_deck(&app, waiting, &deck, 2).await;
+            let mut actor = connect_and_hello(url.clone()).await;
+            for (id, (code, event)) in [(idle, &idle_event), (waiting, &waiting_event)]
+                .into_iter()
+                .enumerate()
+            {
+                let request_id = TournamentRequestId(id as u64 + 1);
+                acked_view(
+                    &mut actor,
+                    ClientMessage::SubmitTournamentDeck {
+                        code: code.to_string(),
+                        player_token: event.tokens[&event.last].clone(),
+                        deck: deck.clone(),
+                        request_id: Some(request_id),
+                    },
+                    request_id,
+                )
+                .await;
+            }
+            let tables = |code: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.tournament_hosting
+                        .lock()
+                        .await
+                        .tables()
+                        .into_iter()
+                        .filter(|table| table.code == code)
+                        .count()
+                }
+            };
+            assert_eq!(
+                tables(idle).await,
+                2,
+                "reach: the idle event took the share"
+            );
+            assert_eq!(tables(waiting).await, 0, "reach: the other event waits");
+
+            // Nobody sat at the idle event's tables: both are reclaimed. The
+            // sweep leaves a table whose session is held to a later tick.
+            let long = Instant::now() + server_core::UNCLAIMED_TABLE_TTL + Duration::from_secs(1);
+            while tables(idle).await > 0 {
+                sweep_tables_at(&app, long).await;
+                tokio::task::yield_now().await;
+            }
+
+            // Claims for both of its pairings, from one connection, reopen
+            // only one table, and leave the other slot to the waiting event.
+            let mut claimant = connect_and_hello(url.clone()).await;
+            let mut granted = 0;
+            for (id, pairing_id) in idle_event.round_one.iter().enumerate() {
+                let entrant = &pairing_players(&app, idle, *pairing_id).await[0];
+                send_test_message(
+                    &mut claimant,
+                    &claim_frame(idle, &idle_event.tokens[entrant], 10 + id as u64),
+                    false,
+                )
+                .await;
+                match recv_server_message(&mut claimant).await {
+                    ServerMessage::HostedSeatGranted { .. } => granted += 1,
+                    ServerMessage::HostedSeatRefused { .. } => {}
+                    other => panic!("unexpected claim reply: {other:?}"),
+                }
+            }
+            assert_eq!(granted, 1, "one reopened table at a time");
+            assert_eq!(tables(idle).await, 1);
+            maybe_spawn_tournament_matches(
+                waiting,
+                TournamentSpawnSource::PendingRehost,
+                &app.lobby,
+                &app.lobby_subscribers,
+                &app.sessions,
+                &app.db,
+                &app.combos,
+                &app.tournament_hosting,
+                &app.context.game_executor,
+                &app.game_db,
+                app.context.limits.max_games,
+            )
+            .await;
+            assert_eq!(tables(waiting).await, 1, "the waiting event is hosted");
+
+            let reopened = app
+                .tournament_hosting
+                .lock()
+                .await
+                .tables()
+                .into_iter()
+                .find(|table| table.code == idle)
+                .expect("reopened")
+                .pairing_id;
+
+            // The reopened table nobody sat at waits only the short window.
+            let short = Instant::now() + server_core::REOPENED_TABLE_TTL + Duration::from_secs(1);
+            while tables(idle).await > 0 {
+                sweep_tables_at(&app, short).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tables(waiting).await, 1);
+
+            // Claimed again, the event still gets only one table, and the
+            // pairing whose claimed table nobody attended waits its cooldown,
+            // so the other pairing's claimant gets the slot.
+            for (id, pairing_id) in idle_event.round_one.iter().enumerate() {
+                let entrant = &pairing_players(&app, idle, *pairing_id).await[1];
+                send_test_message(
+                    &mut claimant,
+                    &claim_frame(idle, &idle_event.tokens[entrant], 20 + id as u64),
+                    false,
+                )
+                .await;
+                let reply = recv_server_message(&mut claimant).await;
+                assert_eq!(
+                    matches!(reply, ServerMessage::HostedSeatGranted { .. }),
+                    *pairing_id != reopened,
+                    "{reply:?}"
+                );
+            }
+            assert_eq!(tables(idle).await, 1, "never more than one through claims");
+        })
+        .await;
+        server.abort();
+        result.expect("claims alone must not hold the hosted share");
+    }
+
+    /// The worker's hosting of a pairing again, once its entrants sat at its
+    /// table and left it with no result, is a later table: it waits only the
+    /// short window, the event gets one at a time while nobody attaches, and
+    /// a re-hosted table nobody came to is reclaimed and not hosted again by
+    /// the worker. Entrants who attach and leave cannot buy their event a
+    /// stream of tables nobody sits at.
+    #[tokio::test]
+    async fn a_deserted_table_is_hosted_again_only_as_a_gated_later_table() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            let event = seed_event_awaiting_last_deck(&app, code, &deck, 4).await;
+            let mut actor = connect_and_hello(url.clone()).await;
+            acked_view(
+                &mut actor,
+                ClientMessage::SubmitTournamentDeck {
+                    code: code.to_string(),
+                    player_token: event.tokens[&event.last].clone(),
+                    deck: deck.clone(),
+                    request_id: Some(TournamentRequestId(1)),
+                },
+                TournamentRequestId(1),
+            )
+            .await;
+            let tables = || {
+                let app = app.clone();
+                async move { app.tournament_hosting.lock().await.tables() }
+            };
+            let rehost = || {
+                let app = app.clone();
+                async move {
+                    maybe_spawn_tournament_matches(
+                        code,
+                        TournamentSpawnSource::PendingRehost,
+                        &app.lobby,
+                        &app.lobby_subscribers,
+                        &app.sessions,
+                        &app.db,
+                        &app.combos,
+                        &app.tournament_hosting,
+                        &app.context.game_executor,
+                        &app.game_db,
+                        app.context.limits.max_games,
+                    )
+                    .await;
+                }
+            };
+            assert_eq!(tables().await.len(), 2, "reach: both pairings hosted");
+
+            // Every entrant sits down, and every one leaves: no result.
+            for pairing_id in event.round_one.clone() {
+                let game = hosted_game_code(&app, code, pairing_id)
+                    .await
+                    .expect("hosted");
+                let players = pairing_players(&app, code, pairing_id).await;
+                let mut sockets = Vec::new();
+                for player in &players {
+                    sockets.push(
+                        claim_and_attach_seat(&app, &url, code, pairing_id, &event.tokens[player])
+                            .await,
+                    );
+                }
+                for (seat, (socket, left_ago)) in sockets.into_iter().zip([300, 200]).enumerate() {
+                    let player = PlayerId(seat as u8);
+                    leave_table(&app, &game, socket, player).await;
+                    backdate_absence(
+                        &app,
+                        &game,
+                        player,
+                        Duration::from_secs(left_ago),
+                        Duration::from_secs(120),
+                    )
+                    .await;
+                }
+            }
+            while !tables().await.is_empty() {
+                sweep_tables_at(&app, Instant::now()).await;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                app.tournament_hosting
+                    .lock()
+                    .await
+                    .pending_rehost_tournaments(),
+                [code],
+                "reach: both pairings are to be hosted again"
+            );
+
+            // The worker hosts one again, on the short window, and no other
+            // while nobody attaches to it.
+            rehost().await;
+            rehost().await;
+            let hosted = tables().await;
+            assert_eq!(hosted.len(), 1, "one later table at a time");
+            assert!(
+                hosted[0].unclaimed_at <= Instant::now() + server_core::REOPENED_TABLE_TTL,
+                "a later table waits only the short window"
+            );
+
+            // Nobody came: it is reclaimed, the worker leaves it be, and hosts
+            // the other pairing again.
+            let short = Instant::now() + server_core::REOPENED_TABLE_TTL + Duration::from_secs(1);
+            while tables()
+                .await
+                .iter()
+                .any(|table| table.key == hosted[0].key)
+            {
+                sweep_tables_at(&app, short).await;
+                tokio::task::yield_now().await;
+            }
+            rehost().await;
+            let next = tables().await;
+            assert_eq!(next.len(), 1);
+            assert_ne!(next[0].pairing_id, hosted[0].pairing_id);
+
+            let short = Instant::now() + server_core::REOPENED_TABLE_TTL + Duration::from_secs(1);
+            while !tables().await.is_empty() {
+                sweep_tables_at(&app, short).await;
+                tokio::task::yield_now().await;
+            }
+            rehost().await;
+            assert!(
+                tables().await.is_empty(),
+                "a reclaimed pairing is reopened only by a claim"
+            );
+            assert!(app
+                .tournament_hosting
+                .lock()
+                .await
+                .pending_rehost_tournaments()
+                .is_empty());
+        })
+        .await;
+        server.abort();
+        result.expect("a deserted table must be hosted again only as a gated later table");
+    }
+
+    /// On a server whose hosted share is one table, a claim reopening a
+    /// reclaimed pairing yields the free slot to another event's pairing
+    /// waiting for its first table, and the refused claim leaves nothing
+    /// queued.
+    #[tokio::test]
+    async fn a_claim_yields_the_last_hosted_slot_to_another_events_first_table() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let mut context = ServerContext {
+            hosted_match_spawning: true,
+            ..ServerContext::default()
+        };
+        context.limits.max_games = 2;
+        let (url, server, _temp_dir, app) = crate::issue_4548_full_create_tests::spawn_server(
+            ServerMode::Full,
+            draft_pools::DraftPools::default(),
+            Arc::new(db),
+            context,
+        )
+        .await;
+        let (idle, waiting) = ("IDLE", "WAITING");
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            let idle_event = seed_event_awaiting_last_deck(&app, idle, &deck, 2).await;
+            let waiting_event = seed_event_awaiting_last_deck(&app, waiting, &deck, 2).await;
+            let mut actor = connect_and_hello(url.clone()).await;
+            for (id, (code, event)) in [(idle, &idle_event), (waiting, &waiting_event)]
+                .into_iter()
+                .enumerate()
+            {
+                let request_id = TournamentRequestId(id as u64 + 1);
+                acked_view(
+                    &mut actor,
+                    ClientMessage::SubmitTournamentDeck {
+                        code: code.to_string(),
+                        player_token: event.tokens[&event.last].clone(),
+                        deck: deck.clone(),
+                        request_id: Some(request_id),
+                    },
+                    request_id,
+                )
+                .await;
+            }
+            let tables = |code: &'static str| {
+                let app = app.clone();
+                async move {
+                    app.tournament_hosting
+                        .lock()
+                        .await
+                        .tables()
+                        .into_iter()
+                        .filter(|table| table.code == code)
+                        .count()
+                }
+            };
+            assert_eq!(
+                tables(idle).await,
+                1,
+                "reach: the idle event took the share"
+            );
+            assert_eq!(tables(waiting).await, 0, "reach: the other event waits");
+
+            let long = Instant::now() + server_core::UNCLAIMED_TABLE_TTL + Duration::from_secs(1);
+            while tables(idle).await > 0 {
+                sweep_tables_at(&app, long).await;
+                tokio::task::yield_now().await;
+            }
+
+            let pairing_id = idle_event.round_one[0];
+            let entrant = &pairing_players(&app, idle, pairing_id).await[0];
+            let mut claimant = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut claimant,
+                &claim_frame(idle, &idle_event.tokens[entrant], 10),
+                false,
+            )
+            .await;
+            match recv_server_message(&mut claimant).await {
+                ServerMessage::HostedSeatRefused { .. } => {}
+                other => panic!("the claim must yield the slot: {other:?}"),
+            }
+            assert_eq!(tables(idle).await, 0);
+            let hosting = app.tournament_hosting.lock().await;
+            assert!(
+                hosting.reopens(idle, pairing_id),
+                "a refused claim leaves the pairing reclaimed"
+            );
+            assert!(
+                !hosting
+                    .pending_rehost_tournaments()
+                    .iter()
+                    .any(|code| code == idle),
+                "a refused claim queues nothing"
+            );
+            drop(hosting);
+
+            maybe_spawn_tournament_matches(
+                waiting,
+                TournamentSpawnSource::PendingRehost,
+                &app.lobby,
+                &app.lobby_subscribers,
+                &app.sessions,
+                &app.db,
+                &app.combos,
+                &app.tournament_hosting,
+                &app.context.game_executor,
+                &app.game_db,
+                app.context.limits.max_games,
+            )
+            .await;
+            assert_eq!(tables(waiting).await, 1, "the waiting event is hosted");
+        })
+        .await;
+        server.abort();
+        result.expect("a claim must yield the last slot to another event");
+    }
+
+    /// Once an entrant sits at an event's reopened table and the hosted sweep
+    /// sees them there, the event may reopen its next reclaimed pairing: the
+    /// allowance holds back only a reopened table nobody has attached to.
+    #[tokio::test]
+    async fn an_attended_reopened_table_lets_the_event_reopen_the_next() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(40), async {
+            let event = seed_event_awaiting_last_deck(&app, code, &deck, 4).await;
+            let mut actor = connect_and_hello(url.clone()).await;
+            acked_view(
+                &mut actor,
+                ClientMessage::SubmitTournamentDeck {
+                    code: code.to_string(),
+                    player_token: event.tokens[&event.last].clone(),
+                    deck: deck.clone(),
+                    request_id: Some(TournamentRequestId(1)),
+                },
+                TournamentRequestId(1),
+            )
+            .await;
+            sweep_tables_at(
+                &app,
+                Instant::now() + server_core::UNCLAIMED_TABLE_TTL + Duration::from_secs(1),
+            )
+            .await;
+            assert_eq!(
+                app.sessions.lock().await.game_count(),
+                0,
+                "reach: both reclaimed"
+            );
+            let (first, second) = (event.round_one[0], event.round_one[1]);
+            let entrant = |pairing_id| {
+                let app = app.clone();
+                async move { pairing_players(&app, code, pairing_id).await[0].clone() }
+            };
+            let (first_entrant, second_entrant) = (entrant(first).await, entrant(second).await);
+
+            let mut seat = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut seat,
+                &claim_frame(code, &event.tokens[&first_entrant], 2),
+                false,
+            )
+            .await;
+            let reply = recv_server_message(&mut seat).await;
+            let game = hosted_game_code(&app, code, first)
+                .await
+                .expect("the claim reopens the first pairing");
+            let (full_key, player_token, _) = expect_grant(reply, 2, code, first, &game);
+
+            // Nobody sits at it yet: the next claim is refused.
+            let mut other = connect_and_hello(url.clone()).await;
+            send_test_message(
+                &mut other,
+                &claim_frame(code, &event.tokens[&second_entrant], 3),
+                false,
+            )
+            .await;
+            assert!(matches!(
+                recv_server_message(&mut other).await,
+                ServerMessage::HostedSeatRefused { .. }
+            ));
+
+            send_test_message(
+                &mut seat,
+                &ClientMessage::Reconnect {
+                    game_code: game.clone(),
+                    player_token,
+                    full_key,
+                },
+                false,
+            )
+            .await;
+            assert!(matches!(
+                recv_server_message(&mut seat).await,
+                ServerMessage::GameStarted { .. }
+            ));
+            // The sweep leaves a table whose session is held to a later tick.
+            while app.tournament_hosting.lock().await.reopen_allowance(
+                code,
+                server_core::TableOpening::Claim,
+                4,
+            ) == 0
+            {
+                sweep_tables_at(&app, Instant::now()).await;
+                tokio::task::yield_now().await;
+            }
+
+            send_test_message(
+                &mut other,
+                &claim_frame(code, &event.tokens[&second_entrant], 4),
+                false,
+            )
+            .await;
+            let reply = recv_server_message(&mut other).await;
+            let second_game = hosted_game_code(&app, code, second)
+                .await
+                .expect("the attended table frees the allowance");
+            expect_grant(reply, 4, code, second, &second_game);
+        })
+        .await;
+        server.abort();
+        result.expect("an attended reopened table frees the allowance");
+    }
+
+    /// Both entrants of a reclaimed pairing claim at once: one new table, and
+    /// each is granted their own seat in it.
+    #[tokio::test]
+    async fn entrants_claiming_a_reclaimed_pairing_together_share_one_table() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let event = host_one_pairing(&app, &url, code, &deck).await;
+            sweep_tables_at(&app, Instant::now() + server_core::UNCLAIMED_TABLE_TTL * 2).await;
+            assert_eq!(app.sessions.lock().await.game_count(), 0);
+
+            let mut first = connect_and_hello(url.clone()).await;
+            let mut second = connect_and_hello(url.clone()).await;
+            let claim =
+                |seat: usize| claim_frame(code, &event.seeded.tokens[&event.players[seat]], 9);
+            let (first_claim, second_claim) = (claim(0), claim(1));
+            // Hold the lobby until both claims wait on it, so each is looked
+            // up before either has re-hosted the pairing.
+            let lobby = app.lobby.clone().lock_owned().await;
+            tokio::join!(
+                send_test_message(&mut first, &first_claim, false),
+                send_test_message(&mut second, &second_claim, false),
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lobby);
+            let (first_reply, second_reply) = tokio::join!(
+                recv_server_message(&mut first),
+                recv_server_message(&mut second),
+            );
+            let table = hosted_game_code(&app, code, event.pairing_id)
+                .await
+                .expect("one new table");
+            for (seat, reply) in [(0, first_reply), (1, second_reply)] {
+                let grant = expect_grant(reply, 9, code, event.pairing_id, &table);
+                assert_eq!(grant.2, PlayerId(seat));
+            }
+            assert_eq!(app.sessions.lock().await.game_count(), 1);
+        })
+        .await;
+        server.abort();
+        result.expect("simultaneous claims must share a table");
+    }
+
+    /// A drop settles the pairing while its table is in play: the sweep closes
+    /// the table, tells the seated entrants who won, and leaves the
+    /// tournament's own result alone.
+    #[tokio::test]
+    async fn a_table_whose_pairing_a_drop_settled_is_closed() {
+        use lobby_broker::tournament::PairingOutcome;
+
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let mut event = host_one_pairing(&app, &url, code, &deck).await;
+            let mut stayer = claim_and_attach(&app, &url, code, &event, &event.players[1]).await;
+            app.lobby
+                .lock()
+                .await
+                .tournaments_mut()
+                .drop_player(code, &event.players[0], &SysEnv)
+                .expect("drop");
+            sweep_tables_at(&app, Instant::now()).await;
+
+            assert_eq!(
+                terminal_display(&mut stayer).await.winner,
+                Some(PlayerId(1))
+            );
+            assert_eq!(hosted_game_code(&app, code, event.pairing_id).await, None);
+            assert_eq!(app.sessions.lock().await.game_count(), 0);
+            let view = get_tournament_view(&mut event.actor, code).await;
+            assert_eq!(
+                view.pairings[0].outcome,
+                Some(PairingOutcome::Forfeit {
+                    winner: event.players[1].clone()
+                })
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("a settled pairing must not keep its table");
+    }
+
+    /// With hosted spawning switched off, an accepted tournament action that WOULD host a pairing
     /// spawns no game: the shared game ceiling is untouched and the pairing
     /// stays manually reportable (`ReportGate::Open`), and ordinary game
     /// creation still succeeds afterward. This is the PR #11277 availability
@@ -45367,28 +51761,19 @@ mod game_submission_tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
 
+            backdate_absence(
+                &app,
+                &old_game_code,
+                PlayerId(0),
+                Duration::from_secs(60),
+                Duration::ZERO,
+            )
+            .await;
+
             // No tournament action follows the disconnect. The maintenance
             // worker retires the table without a result, then restores the
             // pairing from that trusted retirement record.
-            let reaper = tokio::spawn(run_background_reaper(
-                StaleSessionReaper::default(),
-                None,
-                app.sessions.clone(),
-                app.draft_sessions.clone(),
-                app.connections.clone(),
-                app.draft_spectators.clone(),
-                app.game_spectators.clone(),
-                app.lobby.clone(),
-                app.lobby_subscribers.clone(),
-                app.game_db.clone(),
-                app.tournament_hosting.clone(),
-                Some(TournamentRehostConfig {
-                    db: app.db.clone(),
-                    combos: app.combos.clone(),
-                    executor: app.context.game_executor.clone(),
-                    max_games: app.context.limits.max_games,
-                }),
-            ));
+            let reaper = spawn_reaper(&app);
             let replacement = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Some(game_code) = app
@@ -45419,13 +51804,19 @@ mod game_submission_tests {
 
             // A delayed completion for the retired game is no longer the
             // owner of this pairing, so it cannot settle the new game.
-            report_tournament_game_over(
-                &app.tournament_hosting,
-                &app.lobby,
-                &old_key,
-                MatchScore { p0_wins: 2, ..Default::default() },
-                Some(PlayerId(0)),
-            ).await;
+            {
+                let mut broker = app.lobby.lock().await;
+                let mut hosting = app.tournament_hosting.lock().await;
+                assert!(!apply_table_closure(
+                    &mut broker,
+                    &mut hosting,
+                    &old_key,
+                    TableClosure::Report {
+                        score: MatchScore { p0_wins: 2, ..Default::default() },
+                        winner: Some(PlayerId(0)),
+                    },
+                ));
+            }
             let view = get_tournament_view(&mut socket, code).await;
             assert_eq!(view.pairings[0].id, pairing_id);
             assert_eq!(view.pairings[0].outcome, None);
@@ -45599,7 +51990,10 @@ mod game_submission_tests {
         result.expect("the conceded hosted match reports its result");
     }
 
-    /// One grace sweep tick over the server's own state, outside any draft.
+    /// One reaper tick's grace sweeps over the server's own state, outside any
+    /// draft, in the reaper's order: the ordinary sweep, which leaves hosted
+    /// tables out, then the hosted-table sweep, at a moment past any lapsed
+    /// seat's return-in-flight allowance.
     async fn hosted_grace_sweep(app: &AppState) {
         sweep_full_disconnect_expiry(
             &app.sessions,
@@ -45610,6 +52004,18 @@ mod game_submission_tests {
             &app.game_db,
             &app.tournament_hosting,
             None,
+        )
+        .await;
+        sweep_hosted_tables(
+            &app.sessions,
+            &app.connections,
+            &app.game_spectators,
+            &app.lobby,
+            &app.lobby_subscribers,
+            &app.tournament_hosting,
+            &app.game_db,
+            Instant::now() + Duration::from_secs(60),
+            &SysEnv,
         )
         .await;
     }
@@ -45774,92 +52180,50 @@ mod game_submission_tests {
         result.expect("the sweep hands over the earlier attempt's terminal");
     }
 
-    /// A match concession whose terminal is refused because a grace sweep's
-    /// terminal committed first hands the tournament what that terminal's
-    /// route hands over, its rehost, and removes the game: when the sweep's
-    /// tick is still retiring the game, and when an earlier tick's commit
-    /// landed but was never shown or handed over. The sweep's own handoff of
-    /// its own commit, which follows, finds no binding and changes nothing.
+    /// A match concession whose terminal is refused because an earlier grace
+    /// attempt's terminal, one naming no winner, committed first but was never
+    /// handed over hands the tournament what that terminal's route would: no
+    /// result, and a rehost. The concession answers the refusal and removes the
+    /// game, and a following sweep tick changes nothing.
     #[tokio::test]
-    async fn the_grace_sweeps_handoff_follows_its_own_commit() {
-        for earlier_tick in [false, true] {
-            let (db, deck) = hosted_tournament_deck_fixture();
-            let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
-            let code = "TOURNEY";
-            let result = tokio::time::timeout(Duration::from_secs(25), async {
-                let (mut socket, pairing_id, game, _) =
-                    hosted_game_with_its_first_seat(&url, &app, code, &deck).await;
-                let swept = if earlier_tick {
-                    commit_an_unhanded_terminal(
-                        &app,
-                        &game,
-                        |_| {},
-                        "Opponent disconnected (grace period expired)",
-                    )
-                    .await;
-                    None
-                } else {
-                    lapse_second_seat(&app, &game).await;
-                    let (expired, terminals) = prepare_full_disconnect_expiry(
-                        &app.sessions,
-                        &app.game_db,
-                        &app.tournament_hosting,
-                        None,
-                    )
-                    .await
-                    .expect("a lapsed seat");
-                    assert!(
-                        terminals.prepared.contains_key(&game),
-                        "reach: the sweep committed"
-                    );
-                    Some((expired, terminals))
-                };
-                let (_, display) = app
-                    .game_db
-                    .full_terminal_display(&game, None)
-                    .unwrap()
-                    .expect("reach: the grace terminal");
-                assert_eq!(display.winner, None);
-
-                send_test_message(&mut socket, &ClientMessage::ConcedeMatch, false).await;
-                let frames = frames_until_error(&mut socket).await;
-                assert_eq!(
-                    error_message(&frames),
-                    "Failed to prepare terminal result: Query is not read-only"
-                );
-                assert!(!app.sessions.lock().await.contains_game(&game));
-                let handed = hosted_pairing_state(&app, code, pairing_id).await;
-                assert_eq!(
-                    handed,
-                    (None, vec![code.to_string()], None),
-                    "earlier tick: {earlier_tick}"
-                );
-
-                if let Some((expired, terminals)) = swept {
-                    retire_full_disconnect_expiry(
-                        &app.sessions,
-                        &app.connections,
-                        &app.game_spectators,
-                        &app.lobby,
-                        &app.lobby_subscribers,
-                        &app.game_db,
-                        &app.tournament_hosting,
-                        None,
-                        expired,
-                        terminals,
-                    )
-                    .await;
-                    assert_eq!(
-                        hosted_pairing_state(&app, code, pairing_id).await,
-                        handed,
-                        "the second handoff changes nothing"
-                    );
-                }
-            })
+    async fn a_concession_refused_by_an_unhanded_grace_terminal_rehosts() {
+        let (db, deck) = hosted_tournament_deck_fixture();
+        let (url, server, _temp_dir, app) = spawn_full_mode_server_with_db(db).await;
+        let code = "TOURNEY";
+        let result = tokio::time::timeout(Duration::from_secs(25), async {
+            let (mut socket, pairing_id, game, _) =
+                hosted_game_with_its_first_seat(&url, &app, code, &deck).await;
+            commit_an_unhanded_terminal(
+                &app,
+                &game,
+                |_| {},
+                "Opponent disconnected (grace period expired)",
+            )
             .await;
-            server.abort();
-            result.expect("one rehost of the swept lifetime");
-        }
+            let (_, display) = app
+                .game_db
+                .full_terminal_display(&game, None)
+                .unwrap()
+                .expect("reach: the grace terminal");
+            assert_eq!(display.winner, None);
+
+            send_test_message(&mut socket, &ClientMessage::ConcedeMatch, false).await;
+            let frames = frames_until_error(&mut socket).await;
+            assert_eq!(error_message(&frames), REFUSED_TERMINAL);
+            assert!(!app.sessions.lock().await.contains_game(&game));
+            let handed = hosted_pairing_state(&app, code, pairing_id).await;
+            assert_eq!(handed, (None, vec![code.to_string()], None), "one rehost");
+
+            hosted_grace_sweep(&app).await;
+            assert_eq!(
+                hosted_pairing_state(&app, code, pairing_id).await,
+                handed,
+                "a later tick changes nothing"
+            );
+        })
+        .await;
+        server.abort();
+        result.expect("one rehost of the unhanded grace terminal");
     }
 
     /// Which route meets a hosted game's lifetime once it is inactive.
@@ -46259,12 +52623,13 @@ mod game_submission_tests {
         }
     }
 
-    /// A route that cannot read a hosted lifetime's tournament binding
-    /// without waiting, because another holder has the hosting lock, keeps
-    /// the game and its binding; the next route that meets it, a grace sweep
-    /// once a seat's grace lapses, retires it and queues its one rehost.
+    /// A match concession that meets a hosted lifetime while another holder
+    /// has the hosting lock waits for it, as the lock order (session → lobby →
+    /// hosting) allows, with the game and its binding untouched; once the lock
+    /// is free it meets the lifetime with no terminal, answers the refusal and
+    /// retires the game with its one rehost.
     #[tokio::test]
-    async fn a_contended_tournament_binding_keeps_the_game_until_a_later_route() {
+    async fn a_contended_tournament_binding_is_handed_over_once_free() {
         let (db, deck) = hosted_tournament_deck_fixture();
         let (url, server, temp_dir, app) = spawn_full_mode_server_with_db(db).await;
         let path = super::issue_4548_full_create_tests::db_path(&temp_dir);
@@ -46275,26 +52640,29 @@ mod game_submission_tests {
             leave_no_terminal(&app, &path, &game, &key, NoTerminalProducer::Retired);
             let held = app.tournament_hosting.lock().await;
             send_test_message(&mut socket, &ClientMessage::ConcedeMatch, false).await;
-            let frames = frames_until_error(&mut socket).await;
-            // Reach: the concession met its lifetime and answered while the
-            // hosting lock was held.
-            assert_eq!(error_message(&frames), REFUSED_TERMINAL);
+            // Reach: the concession holds the game, and is parked on the
+            // hosting lock with the lobby (taken just before it) held.
+            while app.sessions.lock().await.try_session(&game).is_some()
+                || app.lobby.try_lock().is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert!(
                 app.sessions.lock().await.contains_game(&game),
-                "the game stays"
+                "the game stays while the lock is held"
+            );
+            assert_eq!(
+                held.game_code_for(code, pairing_id),
+                Some(game.as_str()),
+                "the binding stays while the lock is held"
             );
             drop(held);
-            assert_eq!(
-                hosted_pairing_state(&app, code, pairing_id).await,
-                (Some(game.clone()), Vec::new(), None),
-                "the binding stays"
-            );
 
-            lapse_second_seat(&app, &game).await;
-            hosted_grace_sweep(&app).await;
+            let frames = frames_until_error(&mut socket).await;
+            assert_eq!(error_message(&frames), REFUSED_TERMINAL);
             assert!(
                 !app.sessions.lock().await.contains_game(&game),
-                "the grace sweep retires the game"
+                "the concession retires the game"
             );
             assert_eq!(
                 hosted_pairing_state(&app, code, pairing_id).await,
@@ -46304,13 +52672,13 @@ mod game_submission_tests {
         })
         .await;
         server.abort();
-        result.expect("a later route rehosts the contended lifetime");
+        result.expect("the contended lifetime is rehosted once the lock is free");
     }
 
     /// A second route of a lifetime another route already rehosted changes
-    /// nothing: a grace sweep records the lifetime with no terminal, a match
-    /// concession then retires the game and queues its rehost, and the
-    /// sweep's retirement finds the game gone and leaves the one rehost.
+    /// nothing: a match concession meets the lifetime with no terminal,
+    /// retires the game and queues its rehost, and a grace sweep tick after
+    /// the other seat lapses finds no table left.
     #[tokio::test]
     async fn a_second_route_of_a_rehosted_lifetime_changes_nothing() {
         let (db, deck) = hosted_tournament_deck_fixture();
@@ -46322,21 +52690,6 @@ mod game_submission_tests {
                 hosted_game_with_its_first_seat(&url, &app, code, &deck).await;
             leave_no_terminal(&app, &path, &game, &key, NoTerminalProducer::Retired);
             lapse_second_seat(&app, &game).await;
-            let (expired, terminals) = prepare_full_disconnect_expiry(
-                &app.sessions,
-                &app.game_db,
-                &app.tournament_hosting,
-                None,
-            )
-            .await
-            .expect("a lapsed seat");
-            assert!(
-                matches!(
-                    terminals.ended_elsewhere.get(&game).map(|ended| ended.end),
-                    Some(StoredEnd::NoTerminal { .. })
-                ),
-                "reach: the sweep recorded the lifetime with no terminal"
-            );
 
             send_test_message(&mut socket, &ClientMessage::ConcedeMatch, false).await;
             let frames = frames_until_error(&mut socket).await;
@@ -46349,23 +52702,11 @@ mod game_submission_tests {
                 "the concession's one rehost"
             );
 
-            retire_full_disconnect_expiry(
-                &app.sessions,
-                &app.connections,
-                &app.game_spectators,
-                &app.lobby,
-                &app.lobby_subscribers,
-                &app.game_db,
-                &app.tournament_hosting,
-                None,
-                expired,
-                terminals,
-            )
-            .await;
+            hosted_grace_sweep(&app).await;
             assert_eq!(
                 hosted_pairing_state(&app, code, pairing_id).await,
                 rehosted,
-                "the sweep's retirement changes nothing"
+                "the sweep changes nothing"
             );
         })
         .await;
@@ -46373,99 +52714,30 @@ mod game_submission_tests {
         result.expect("one rehost of a lifetime two routes met");
     }
 
-    /// A grace sweep that read a hosted lifetime with no terminal leaves its
-    /// game to the next tick when the game moved after that read: an action
-    /// between the sweep's read and its retirement keeps the game and its
-    /// binding, and once the row the action's save wrote is deleted too, a
-    /// later tick retires the game with its one rehost.
+    /// A hosted-table sweep tick that cannot take a game's session, because
+    /// another holder has it (an action's own work), leaves the table to a
+    /// later tick with its game and binding; once the session is free, a tick
+    /// meets the lifetime with no terminal and retires the game with its one
+    /// rehost.
     #[tokio::test]
-    async fn a_game_that_moved_since_the_sweeps_read_is_left_to_the_next_tick() {
+    async fn a_held_game_is_left_to_the_next_tick() {
         let (db, deck) = hosted_tournament_deck_fixture();
         let (url, server, temp_dir, app) = spawn_full_mode_server_with_db(db).await;
         let path = super::issue_4548_full_create_tests::db_path(&temp_dir);
         let code = "TOURNEY";
         let result = tokio::time::timeout(Duration::from_secs(25), async {
-            let (mut socket, pairing_id, game, key) =
+            let (_socket, pairing_id, game, key) =
                 hosted_game_with_its_first_seat(&url, &app, code, &deck).await;
-            {
-                let mut session = lock_session(&app.sessions, &game).await.unwrap();
-                session.state.phase = engine::types::phase::Phase::PreCombatMain;
-                session.state.waiting_for = engine::types::game_state::WaitingFor::Priority {
-                    player: PlayerId(0),
-                };
-                session.state.priority_player = PlayerId(0);
-            }
+            no_save_pending(&app).await;
             leave_no_terminal(&app, &path, &game, &key, NoTerminalProducer::Deleted);
             lapse_second_seat(&app, &game).await;
-            let (expired, terminals) = prepare_full_disconnect_expiry(
-                &app.sessions,
-                &app.game_db,
-                &app.tournament_hosting,
-                None,
-            )
-            .await
-            .expect("a lapsed seat");
-            let read_at = match terminals.ended_elsewhere.get(&game).map(|ended| ended.end) {
-                Some(StoredEnd::NoTerminal { revision }) => revision,
-                _ => panic!("reach: the sweep recorded the lifetime with no terminal"),
-            };
 
-            send_test_message(
-                &mut socket,
-                &ClientMessage::Action {
-                    action: GameAction::PassPriority,
-                },
-                false,
-            )
-            .await;
-            loop {
-                match recv_server_message(&mut socket).await {
-                    ServerMessage::StateUpdate { .. } => break,
-                    frame @ (ServerMessage::Error { .. } | ServerMessage::ActionFailed { .. }) => {
-                        panic!("the action was refused: {frame:?}")
-                    }
-                    _ => {}
-                }
-            }
-            assert_ne!(
-                lock_session(&app.sessions, &game)
-                    .await
-                    .unwrap()
-                    .state_revision,
-                read_at,
-                "reach: the game moved since the sweep's read"
-            );
-
-            no_save_pending(&app).await;
-            // Reach: no other holder can leave the game to a later tick.
-            assert_eq!(
-                app.game_db.full_saves.pending_games(),
-                0,
-                "no save is pending"
-            );
-            drop(
-                app.sessions
-                    .lock()
-                    .await
-                    .try_session(&game)
-                    .expect("the game's session is free"),
-            );
-            retire_full_disconnect_expiry(
-                &app.sessions,
-                &app.connections,
-                &app.game_spectators,
-                &app.lobby,
-                &app.lobby_subscribers,
-                &app.game_db,
-                &app.tournament_hosting,
-                None,
-                expired,
-                terminals,
-            )
-            .await;
+            let held = lock_session(&app.sessions, &game).await.unwrap();
+            hosted_grace_sweep(&app).await;
+            drop(held);
             assert!(
                 app.sessions.lock().await.contains_game(&game),
-                "the moved game stays"
+                "the held game stays"
             );
             assert_eq!(
                 hosted_pairing_state(&app, code, pairing_id).await,
@@ -46473,12 +52745,6 @@ mod game_submission_tests {
                 "its binding stays"
             );
 
-            // The action's save writes the lifetime's row again; once it has
-            // landed, the retention window deletes that row too.
-            no_save_pending(&app).await;
-            leave_no_terminal(&app, &path, &game, &key, NoTerminalProducer::Deleted);
-
-            lapse_second_seat(&app, &game).await;
             hosted_grace_sweeps_until_retired(&app, &game).await;
             assert!(
                 !app.sessions.lock().await.contains_game(&game),
@@ -46492,7 +52758,7 @@ mod game_submission_tests {
         })
         .await;
         server.abort();
-        result.expect("a later tick rehosts the moved game");
+        result.expect("a later tick rehosts the held game");
     }
 
     /// Waits until every save queued so far has finished.
@@ -46851,14 +53117,19 @@ mod game_submission_tests {
                 ..Default::default()
             };
 
-            report_tournament_game_over(
-                &app.tournament_hosting,
-                &app.lobby,
-                &old_key,
-                score,
-                Some(PlayerId(0)),
-            )
-            .await;
+            {
+                let mut broker = app.lobby.lock().await;
+                let mut hosting = app.tournament_hosting.lock().await;
+                assert!(!apply_table_closure(
+                    &mut broker,
+                    &mut hosting,
+                    &old_key,
+                    TableClosure::Report {
+                        score,
+                        winner: Some(PlayerId(0)),
+                    },
+                ));
+            }
             retire_abandoned_game_routes(
                 &app.sessions,
                 &app.connections,
@@ -46927,21 +53198,29 @@ mod game_submission_tests {
                 Some(current_key.clone())
             );
 
-            let artifact = {
-                let session = current_session.lock().await;
-                terminal_artifact(&session, Some(PlayerId(0)), "Game ended".to_string(), None)
-                    .unwrap()
+            let deliveries = {
+                let mut session = current_session.lock().await;
+                let mut artifact =
+                    terminal_artifact(&session, Some(PlayerId(0)), "Game ended".to_string(), None)
+                        .unwrap();
+                commit_full_terminal(
+                    &app.game_db,
+                    &app.lobby,
+                    &app.lobby_subscribers,
+                    &app.tournament_hosting,
+                    &mut session,
+                    &mut artifact,
+                    TableClosure::Report {
+                        score,
+                        winner: Some(PlayerId(0)),
+                    },
+                )
+                .await
+                .deliveries
+                .map_err(TerminalPreparationFailure::message)
+                .unwrap()
             };
-            let deliveries = prepare_full_terminal(&app.game_db, artifact).await.unwrap();
             assert_eq!(deliveries[0].1.key, current_key);
-            report_tournament_game_over(
-                &app.tournament_hosting,
-                &app.lobby,
-                &current_key,
-                score,
-                Some(PlayerId(0)),
-            )
-            .await;
             let routes = remove_current_session_and_routes(
                 &app.sessions,
                 &app.connections,
@@ -47099,6 +53378,55 @@ mod game_submission_tests {
             result.is_ok(),
             "the terminal commit was never retried to completion"
         );
+    }
+
+    /// Issue #9079: a local game a contest ends leaves its final state to its host's
+    /// export, whether the driver's own terminal commit landed or its lifetime had
+    /// already been retired.
+    #[tokio::test]
+    async fn a_local_game_ended_by_a_contest_stays_exportable_to_its_host() {
+        for retired_elsewhere in [false, true] {
+            let (url, server, _temp_dir, app) = spawn_full_mode_server().await;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let mut host = connect_and_hello(url).await;
+                let (code, _token, key) =
+                    create_started_ai_game(&mut host, None, DeckData::default(), None).await;
+                lock_session(&app.sessions, &code)
+                    .await
+                    .expect("session")
+                    .set_hosting(HostingMode::SingleUser);
+                if retired_elsewhere {
+                    app.game_db.retire_full_key_for_test(&key).expect("fault");
+                }
+
+                start_game_ending_contest(&app, &code).await;
+                while app.sessions.lock().await.contains_game(&code) {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+
+                send_test_message(&mut host, &ClientMessage::ExportAuthoritativeState, false).await;
+                let state = loop {
+                    match recv_server_message(&mut host).await {
+                        ServerMessage::AuthoritativeStateExport { state } => break state,
+                        ServerMessage::AuthoritativeStateExportFailed { message } => {
+                            panic!("retired_elsewhere={retired_elsewhere}: {message}")
+                        }
+                        _ => {}
+                    }
+                };
+                let envelope: TrustedGameStateEnvelope =
+                    serde_json::from_str(&state).expect("trusted envelope");
+                assert_eq!(
+                    envelope.into_game_state().waiting_for,
+                    engine::types::game_state::WaitingFor::GameOver {
+                        winner: Some(PlayerId(0))
+                    }
+                );
+            })
+            .await;
+            server.abort();
+            result.expect("the ended game was never retired and exported");
+        }
     }
 
     /// A commit failure that leaves the Full key no longer active (retired out from
@@ -47872,9 +54200,12 @@ mod game_submission_tests {
         };
 
         // (i) an oversized interaction answers on the benign channel.
-        let handler_rejection = match *GameSubmission::Interaction(oversized.clone())
-            .payload_rejection()
-            .expect_err("an oversized interaction is refused")
+        let handler_rejection = match *(GameSubmission::Interaction {
+            submission: oversized.clone(),
+            at_ms: None,
+        })
+        .payload_rejection()
+        .expect_err("an oversized interaction is refused")
         {
             ServerMessage::ActionRejected { rejection } => rejection,
             ref other => panic!("an oversized paste must not tear the session down: {other:?}"),
@@ -47892,6 +54223,7 @@ mod game_submission_tests {
         // (iii) both layers agree, in variant *and* in reason string.
         let wire_interaction = ClientMessage::Interaction {
             submission: oversized,
+            at_ms: None,
         };
         let wire_reason =
             guard_client_message_before_dispatch(&wire_interaction, ServerMode::Full).unwrap_err();
@@ -47912,13 +54244,14 @@ mod game_submission_tests {
 
         // Reach guard: without it, a `payload_rejection` that always errored
         // would satisfy (i) and (ii).
-        assert!(
-            GameSubmission::Interaction(submission(InteractionResponse::Choose {
+        assert!(GameSubmission::Interaction {
+            submission: submission(InteractionResponse::Choose {
                 choice_id: InteractionChoiceId("a".to_string()),
-            }))
-            .payload_rejection()
-            .is_ok()
-        );
+            }),
+            at_ms: None,
+        }
+        .payload_rejection()
+        .is_ok());
         assert!(GameSubmission::Action(GameAction::PassPriority)
             .payload_rejection()
             .is_ok());
@@ -47945,6 +54278,7 @@ mod game_submission_tests {
                 submission: submission(InteractionResponse::Choose {
                     choice_id: InteractionChoiceId("no-such-choice".to_string()),
                 }),
+                at_ms: None,
             };
             socket
                 .send(WsMessage::Text(
@@ -47981,6 +54315,7 @@ mod game_submission_tests {
 
             let frame = ClientMessage::Interaction {
                 submission: oversized_submission(),
+                at_ms: None,
             };
             socket
                 .send(WsMessage::Text(
@@ -48001,6 +54336,7 @@ mod game_submission_tests {
                 submission: submission(InteractionResponse::Choose {
                     choice_id: InteractionChoiceId("no-such-choice".to_string()),
                 }),
+                at_ms: None,
             };
             socket
                 .send(WsMessage::Text(
@@ -48068,6 +54404,7 @@ mod game_submission_tests {
                 submission: submission(InteractionResponse::Choose {
                     choice_id: InteractionChoiceId("a".to_string()),
                 }),
+                at_ms: None,
             };
             socket
                 .send(WsMessage::Text(
@@ -48397,6 +54734,7 @@ mod mode_gate_tests {
                             choice_id: engine::types::interaction::InteractionChoiceId("c".to_string()),
                         },
                     },
+                    at_ms: None,
                 },
                 "disabled".to_string(),
             ),
@@ -48531,6 +54869,7 @@ mod mode_gate_tests {
                     choice_id: engine::types::interaction::InteractionChoiceId("a".to_string()),
                 },
             },
+            at_ms: None,
         }
     }
 
@@ -48645,6 +54984,11 @@ mod mode_gate_tests {
                 token: "org-tok".into(),
                 rotation_nonce: "nonce".into(),
             },
+            ClientMessage::ClaimHostedSeat {
+                code: "TOUR01".into(),
+                player_token: "player-tok".into(),
+                request_id: TournamentRequestId(8),
+            },
         ]
     }
 
@@ -48749,7 +55093,11 @@ mod mode_gate_tests {
     #[test]
     fn tournament_variants_survive_the_canonical_lobby_roundtrip() {
         let frames = tournament_client_frames();
-        assert_eq!(frames.len(), 9, "every new client variant is covered");
+        assert_eq!(
+            frames.len(),
+            10,
+            "every tournament client variant is covered"
+        );
 
         for msg in &frames {
             let projected = to_lobby_client_message(msg).unwrap_or_else(|| {
@@ -48871,8 +55219,17 @@ mod mode_gate_tests {
                 token: "rotated-tok".into(),
                 expires_at_ms: 1_700_000_000_000,
             },
+            lobby_broker::LobbyServerMessage::HostedSeatRefused {
+                request_id: TournamentRequestId(8),
+                code: "TOUR01".into(),
+                reason: "no hosted game".into(),
+            },
         ];
-        assert_eq!(messages.len(), 8, "every new server variant is covered");
+        assert_eq!(
+            messages.len(),
+            9,
+            "every tournament server variant is covered"
+        );
 
         for msg in messages {
             let expected = serde_json::to_string(&msg).expect("lobby form serializes");
@@ -48938,7 +55295,7 @@ mod handshake_tests {
         SocketIdentity {
             heartbeat_host: None,
             game_code: None,
-            player_id: None,
+            attached_seat: None,
             player_token: None,
             lobby_subscribed: false,
             session_span: None,
@@ -49512,7 +55869,7 @@ mod handshake_tests {
         let mut lobby = lobby_broker::LobbyManager::new();
         let mut identity = empty_identity();
         identity.game_code = Some("GAME01".to_string());
-        identity.player_id = Some(PlayerId(0));
+        identity.attached_seat = Some(PlayerId(0));
 
         assert!(is_joining_current_game(&identity, &lobby, "GAME01"));
         assert!(!is_joining_current_game(&identity, &lobby, "GAME02"));
@@ -49840,7 +56197,7 @@ mod issue_4548_deadlock_tests {
         SocketIdentity {
             heartbeat_host: None,
             game_code: None,
-            player_id: None,
+            attached_seat: None,
             player_token: None,
             lobby_subscribed: false,
             session_span: None,
@@ -50263,8 +56620,8 @@ mod issue_4548_deadlock_tests {
             105,
         );
         let permanent = state.objects.get_mut(&permanent).expect("permanent exists");
-        permanent.power = Some(2);
-        permanent.toughness = Some(2);
+        permanent.set_power(Some(2));
+        permanent.set_toughness(Some(2));
         permanent.keywords = vec![engine::types::Keyword::Flying];
         state
     }
@@ -50295,8 +56652,12 @@ mod issue_4548_deadlock_tests {
         assert!(!json.contains("P1 private card"));
         assert!(final_view["derived"]["unique_authorized_submitter"].is_number());
         assert_eq!(
-            final_view["derived"]["battlefield_keyword_badges"]["5"],
-            serde_json::json!(["Flying"])
+            final_view["derived"]["keyword_markers"]["5"],
+            serde_json::json!(0)
+        );
+        assert_eq!(
+            final_view["derived"]["keyword_lists"][0],
+            serde_json::json!([{ "keyword": "Flying", "origin": { "kind": "unknown" } }])
         );
         let opponent_view = recipient_terminal_final_view_json(&state, PlayerId(1)).unwrap();
         assert!(opponent_view.contains("P1 private card"));
@@ -50556,6 +56917,15 @@ mod issue_4548_deadlock_tests {
         );
     }
 
+    fn expiry_test_db() -> (tempfile::NamedTempFile, SharedGameDb) {
+        let file = tempfile::NamedTempFile::new().expect("temporary game database");
+        let db = Arc::new(
+            persistence::GameDb::open(file.path(), persistence::SessionRetention::Multiplayer)
+                .expect("open temporary game database"),
+        );
+        (file, db)
+    }
+
     #[tokio::test]
 
     async fn lobby_expiry_releases_broker_before_waiting_for_connections() {
@@ -50584,13 +56954,15 @@ mod issue_4548_deadlock_tests {
         let game_state: SharedState = Arc::new(Mutex::new(SessionManager::new()));
         let tournament_hosting: SharedTournamentHosting =
             Arc::new(Mutex::new(server_core::TournamentHostingManager::new()));
+        let (_db_file, game_db) = expiry_test_db();
         let cleanup = tokio::spawn({
-            let (lobby, connections, spectators, game_state, tournament_hosting) = (
+            let (lobby, connections, spectators, game_state, tournament_hosting, game_db) = (
                 lobby.clone(),
                 connections.clone(),
                 spectators.clone(),
                 game_state.clone(),
                 tournament_hosting.clone(),
+                game_db.clone(),
             );
             async move {
                 finish_lobby_expiry_sweep(
@@ -50600,8 +56972,10 @@ mod issue_4548_deadlock_tests {
                     &spectators,
                     &game_state,
                     &tournament_hosting,
+                    &game_db,
                     &sweep,
                     routes,
+                    &SysEnv,
                 )
                 .await;
             }
@@ -50665,6 +57039,7 @@ mod issue_4548_deadlock_tests {
         let game_state: SharedState = Arc::new(Mutex::new(SessionManager::new()));
         let tournament_hosting: SharedTournamentHosting =
             Arc::new(Mutex::new(server_core::TournamentHostingManager::new()));
+        let (_db_file, game_db) = expiry_test_db();
         finish_lobby_expiry_sweep(
             &lobby,
             &subscribers,
@@ -50672,8 +57047,10 @@ mod issue_4548_deadlock_tests {
             &spectators,
             &game_state,
             &tournament_hosting,
+            &game_db,
             &sweep,
             routes,
+            &SysEnv,
         )
         .await;
         let conns = connections.lock().await;
@@ -51090,7 +57467,7 @@ mod issue_4548_deadlock_tests {
         let (tx, _rx) = crate::socket_mailbox::channel();
         let mut identity = empty_identity();
         identity.game_code = Some(code.clone());
-        identity.player_id = Some(PlayerId(0));
+        identity.attached_seat = Some(PlayerId(0));
         identity.player_token = Some(token);
         let teardown = tokio::spawn({
             let state = state.clone();
@@ -54158,6 +60535,52 @@ mod state_codec_handshake_tests {
 mod pt_projection_tests {
     use super::*;
 
+    mod counter_recipient_board {
+        include!("../../engine/tests/fixtures/counter_recipient_board.rs");
+    }
+
+    /// CR 400.7 + CR 708.5: the update frame each seat and the spectator is sent.
+    #[test]
+    fn player_and_spectator_frames_carry_counter_recipient_incarnation() {
+        let db = engine::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+        let board = counter_recipient_board::board(&db);
+        let key = server_core::FullSessionKey {
+            game_code: "COUNTERS".into(),
+            generation: 1,
+        };
+        let turn_controller = PlayerId(2);
+        for (state, controller) in [
+            (board.state.clone(), None),
+            (board.controlled_by(turn_controller), Some(turn_controller)),
+        ] {
+            let source = game_executor::StateUpdateSource {
+                revision: 7,
+                state: &state,
+                events: board.events.as_slice().into(),
+                log_entries: &[],
+                decision: None,
+                saying: false,
+            }
+            .guarded("COUNTERS")
+            .unwrap();
+            let seats = (0..4).map(PlayerId).map(|seat| {
+                let frame = build_state_update_message(&source, &key, seat, Vec::new(), &[]);
+                (seat, frame)
+            });
+            let spectator =
+                build_spectator_state_update_message(&key, &state, &source.events, &[], 7).unwrap();
+            for (viewer, frame) in seats.chain([(SPECTATOR_PLAYER_ID, spectator)]) {
+                let frame = serde_json::to_value(frame).unwrap();
+                board.assert_view(
+                    viewer,
+                    viewer == PlayerId(0) || Some(viewer) == controller,
+                    &frame["data"]["events"],
+                    &frame["data"]["state"],
+                );
+            }
+        }
+    }
+
     #[test]
     fn player_and_spectator_frames_keep_the_same_newest_rules_and_residual_glows() {
         use engine::game::scenario::GameScenario;
@@ -54206,6 +60629,7 @@ mod pt_projection_tests {
             events: events.as_slice().into(),
             log_entries: &[],
             decision: None,
+            saying: false,
         }
         .guarded("PTPROJ")
         .unwrap();
@@ -54291,6 +60715,7 @@ mod auto_pass_refusal_wire_tests {
             events: std::borrow::Cow::Borrowed(&[]),
             log_entries: &[],
             decision: Some((&decision).into()),
+            saying: false,
         };
         let full_key = server_core::FullSessionKey {
             game_code: "REFUSE".to_string(),
@@ -54303,6 +60728,658 @@ mod auto_pass_refusal_wire_tests {
         let derived = serde_json::from_value(wire["data"]["derived"].clone())
             .expect("the derived block decodes");
         (wire, derived)
+    }
+
+    mod transport {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../engine/tests/integration/choice_presentation/repeatable/transport.rs"
+        ));
+    }
+    #[tokio::test]
+    async fn repeatable_transport() {
+        use engine::types::actions::GameAction;
+        use engine::types::game_state::GameState;
+        use engine::types::interaction::InteractionSubmission;
+        use engine::types::player::PlayerId;
+        struct Server<'a> {
+            session: &'a mut GameSession,
+            tokens: Vec<String>,
+            db: &'a engine::database::card_db::CardDatabase,
+        }
+        impl transport::Transport for Server<'_> {
+            fn install(&mut self, state: GameState) {
+                self.session.state = state;
+            }
+            fn state(&self) -> GameState {
+                self.session.state.clone()
+            }
+            fn act(&mut self, actor: PlayerId, action: GameAction) -> bool {
+                self.session
+                    .handle_action_with_card_db_outcome_at(
+                        &self.tokens[usize::from(actor.0)],
+                        action,
+                        Some(self.db),
+                        1,
+                    )
+                    .is_ok()
+            }
+            fn submit(&mut self, actor: PlayerId, input: InteractionSubmission) -> bool {
+                self.session
+                    .handle_interaction_with_rejection_at(
+                        &self.tokens[usize::from(actor.0)],
+                        input,
+                        1,
+                    )
+                    .is_ok()
+            }
+            fn view(&self, state: &GameState, seat: PlayerId) -> serde_json::Value {
+                let key = server_core::FullSessionKey {
+                    game_code: "COST".into(),
+                    generation: 1,
+                };
+                let spectator = serde_json::to_value(
+                    build_spectator_state_update_message(&key, state, &[], &[], 1).unwrap(),
+                )
+                .unwrap();
+                assert!(spectator["data"]["derived"]
+                    .get("choice_presentation")
+                    .is_none());
+                let (wire, decoded) = sent_frame(state, seat);
+                let prompt = &wire["data"]["derived"]["choice_presentation"];
+                assert_eq!(
+                    serde_json::to_value(decoded.choice_presentation).unwrap(),
+                    *prompt
+                );
+                prompt.clone()
+            }
+        }
+        let db = std::sync::Arc::new(
+            engine::database::card_db::CardDatabase::from_integration_fixture().unwrap(),
+        );
+        let mut manager = SessionManager::new();
+        let (code, first) = manager
+            .create_game_n_players(
+                Default::default(),
+                None,
+                "Host".into(),
+                None,
+                3,
+                Default::default(),
+                None,
+            )
+            .unwrap();
+        let handle = manager.session(&code).unwrap();
+        let mut session = handle.lock().await;
+        let mut tokens = vec![first];
+        for i in 1..3 {
+            tokens.push(
+                session
+                    .join_with_reservation(Default::default(), None, format!("Seat {i}"), None)
+                    .unwrap()
+                    .0,
+            );
+        }
+        let mut host = Server {
+            session: &mut session,
+            tokens,
+            db: &db,
+        };
+        transport::run(&mut host, &db);
+    }
+    #[tokio::test]
+    async fn kicker_transport() {
+        use engine::game::derived_views::ClientGameStateRef;
+        use engine::game::object_reads::Reader;
+        use engine::types::ability::KickerVariant::{First, Second};
+        use engine::types::ability::TargetRef;
+        use engine::types::action_rejection::ActionRejectionCode;
+        use engine::types::counter::CounterType;
+        use engine::types::game_state::StackEntryKind;
+        use engine::types::interaction::InteractionSessionId;
+        use engine::types::mana::{ManaColor, ManaType, ManaUnit};
+        use engine::types::phase::Phase;
+        use engine::types::zones::Zone;
+
+        let db = std::sync::Arc::new(
+            engine::database::card_db::CardDatabase::from_integration_fixture().unwrap(),
+        );
+        for (name, mana, controller, casualty) in [
+            ("Agate Instigator", ManaColor::Red, P0, false),
+            ("Agate Instigator", ManaColor::Red, P1, false),
+            ("Whispers of the Muse", ManaColor::Blue, P0, false),
+            ("Whispers of the Muse", ManaColor::Blue, P1, false),
+            ("Pouncing Kavu", ManaColor::Red, P0, false),
+            ("Burst Lightning", ManaColor::Red, P0, false),
+            ("Burst Lightning", ManaColor::Red, P0, true),
+            ("Burst Lightning", ManaColor::Red, P1, false),
+            ("Blood Beckoning", ManaColor::Black, P0, false),
+            ("Archangel of Wrath", ManaColor::White, P0, false),
+            ("Everflowing Chalice", ManaColor::Blue, P0, false),
+            ("Pouncing Kavu", ManaColor::Red, P1, false),
+        ] {
+            let fixed = match name {
+                "Agate Instigator" => Some((
+                    "Offspring",
+                    "{1}{R}",
+                    engine::types::ability::AdditionalCostOrigin::Offspring,
+                    4,
+                    2,
+                )),
+                "Whispers of the Muse" => Some((
+                    "Buyback",
+                    "{5}",
+                    engine::types::ability::AdditionalCostOrigin::Other,
+                    6,
+                    1,
+                )),
+                _ => None,
+            };
+            let mut scenario = if controller == P0 && fixed.is_none() {
+                GameScenario::new()
+            } else {
+                GameScenario::new_n_player(3, 42)
+            };
+            scenario.at_phase(Phase::PreCombatMain);
+            let object_id = scenario.add_real_card(P0, name, Zone::Hand, &db);
+            for color in [mana, mana, mana, mana, ManaColor::Red, ManaColor::Black] {
+                scenario.add_basic_land(P0, if fixed.is_some() { mana } else { color });
+            }
+            let sacrifice = casualty.then(|| {
+                scenario.add_real_card(P0, "Anhelo, the Painter", Zone::Battlefield, &db);
+                scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db)
+            });
+            let targets = ["Silvercoat Lion", "Grizzly Bears"]
+                .map(|n| scenario.add_real_card(P0, n, Zone::Graveyard, &db));
+            let slaver = (controller == P1).then(|| {
+                for seat in [P0, P1, PlayerId(2)] {
+                    scenario.with_library_top(seat, &["Forest"; 3]);
+                }
+                scenario.with_mana_pool(
+                    P1,
+                    (0..4)
+                        .map(|_| {
+                            ManaUnit::new(
+                                ManaType::Colorless,
+                                engine::types::identifiers::ObjectId(0),
+                                false,
+                                vec![],
+                            )
+                        })
+                        .collect(),
+                );
+                scenario.add_real_card(P1, "Mindslaver", Zone::Battlefield, &db)
+            });
+            let mut runner = scenario.build();
+            engine::game::rehydrate_game_from_card_db(runner.state_mut(), &db);
+            engine::game::install_card_db(runner.state_mut(), db.clone());
+            engine::game::interaction::bind_interaction_authority(
+                runner.state_mut(),
+                InteractionSessionId("wire".into()),
+            )
+            .unwrap();
+            if let Some(slaver) = slaver {
+                runner.act(GameAction::PassPriority).unwrap();
+                runner
+                    .activate(slaver, 0)
+                    .target_player(P0)
+                    .pay_with(&[slaver])
+                    .resolve();
+                for _ in 0..3 {
+                    runner.advance_to_end_step();
+                    if matches!(
+                        runner.state().waiting_for,
+                        WaitingFor::DeclareAttackers { .. }
+                    ) {
+                        runner.declare_attackers(&[]).unwrap();
+                        runner.advance_to_end_step();
+                    }
+                    runner.advance_to_phase(Phase::PreCombatMain);
+                }
+                assert_eq!(runner.state().active_player, P0);
+                assert_eq!(runner.state().turn_decision_controller, Some(P1));
+            }
+            let card_id = runner.state().objects[&object_id].card_id;
+            let mut manager = SessionManager::new();
+            let (code, host) = manager
+                .create_game_n_players(
+                    Default::default(),
+                    None,
+                    "Host".into(),
+                    None,
+                    runner.state().players.len().try_into().unwrap(),
+                    Default::default(),
+                    None,
+                )
+                .unwrap();
+            let handle = manager.session(&code).unwrap();
+            let mut session = handle.lock().await;
+            let mut tokens = vec![host];
+            for player in runner.state().players.iter().skip(1) {
+                tokens.push(
+                    session
+                        .join_with_reservation(
+                            Default::default(),
+                            None,
+                            format!("Seat {}", player.id.0),
+                            None,
+                        )
+                        .unwrap()
+                        .0,
+                );
+            }
+            session.state = runner.state().clone();
+            let submit = |session: &mut GameSession, actor: PlayerId, action| {
+                let message = serde_json::to_string(&ClientMessage::Action { action }).unwrap();
+                let ClientMessage::Action { action } = serde_json::from_str(&message).unwrap()
+                else {
+                    unreachable!()
+                };
+                match session.handle_action_with_card_db_outcome_at(
+                    &tokens[usize::from(actor.0)],
+                    action,
+                    Some(&db),
+                    1,
+                ) {
+                    Ok(_) => Ok(()),
+                    Err(SessionActionError::Rejected(reason)) => Err(reason.code),
+                    Err(error) => panic!("session failure: {error:?}"),
+                }
+            };
+            submit(
+                &mut session,
+                controller,
+                GameAction::CastSpell {
+                    object_id,
+                    card_id,
+                    targets: vec![],
+                    payment_mode: CastPaymentMode::Auto,
+                },
+            )
+            .unwrap();
+            if let Some(bears) = sacrifice {
+                submit(
+                    &mut session,
+                    controller,
+                    GameAction::DecideOptionalCost { index: 0 },
+                )
+                .unwrap();
+                let waiting = &session.state.waiting_for;
+                if let WaitingFor::PayCost { choices, .. } = waiting {
+                    assert!(choices.contains(&bears));
+                    submit(
+                        &mut session,
+                        controller,
+                        GameAction::SelectCards { cards: vec![bears] },
+                    )
+                    .unwrap();
+                }
+            } else if name == "Burst Lightning" {
+                submit(
+                    &mut session,
+                    controller,
+                    GameAction::SelectTargets {
+                        targets: vec![TargetRef::Player(P1)],
+                    },
+                )
+                .unwrap();
+            }
+            let multikicker = name == "Everflowing Chalice";
+            if name == "Archangel of Wrath" || multikicker {
+                submit(
+                    &mut session,
+                    controller,
+                    GameAction::DecideOptionalCost { index: 0 },
+                )
+                .unwrap();
+            }
+            let state = &session.state.clone();
+            let key = server_core::FullSessionKey {
+                game_code: "COST".into(),
+                generation: 1,
+            };
+            let spectator = serde_json::to_value(
+                build_spectator_state_update_message(&key, state, &[], &[], 1).unwrap(),
+            )
+            .unwrap();
+            assert!(spectator["data"]["derived"]
+                .get("choice_presentation")
+                .is_none());
+            for player in &state.players {
+                let seat = player.id;
+                let reference =
+                    serde_json::to_value(ClientGameStateRef::wrap(state, Some(seat))).unwrap();
+                let expected = &reference["derived"]["choice_presentation"];
+                assert_eq!(expected.is_object(), seat == controller);
+                if seat == controller {
+                    for (i, amount) in [4, 2].into_iter().enumerate() {
+                        let label = &expected["outcomes"][i]["label"];
+                        if name == "Burst Lightning" && !casualty {
+                            assert_eq!(label["damage_instruction"]["amount"], amount);
+                        } else {
+                            assert!(label.get("damage_instruction").is_none());
+                        }
+                        let decoded: engine::game::derived_views::ChoiceOutcomeLabel =
+                            serde_json::from_value(label.clone()).unwrap();
+                        assert_eq!(&serde_json::to_value(decoded).unwrap(), label);
+                    }
+                    if let Some((keyword, price, ..)) = fixed {
+                        assert_eq!(
+                            expected["question"],
+                            serde_json::json!({"type":"PayKeywordCost","family":{"type":"Once","cost":{"type":keyword,"cost":engine::types::mana::parse_mtgjson_mana_cost(price)}}})
+                        );
+                        assert_eq!(expected["outcomes"][0]["label"]["type"], "Accept");
+                        assert_eq!(expected["outcomes"][1]["label"]["type"], "Decline");
+                    } else {
+                        assert_eq!(expected["question"]["type"], "PayKicker");
+                        assert_eq!(expected["outcomes"][1]["label"]["type"], "DeclineKicker");
+                    }
+                    assert!(expected["interaction_id"].is_string());
+                }
+                let (wire, decoded) = sent_frame(state, seat);
+                if multikicker {
+                    let prompt = &wire["data"]["derived"]["choice_presentation"];
+                    if seat == controller {
+                        // CR 702.33c + CR 702.33d: another payment would be the second kick.
+                        assert_eq!(
+                            prompt["question"]["family"],
+                            serde_json::json!({"type": "Repeatable", "declared": 1, "next_total": 2})
+                        );
+                    } else {
+                        assert!(prompt.is_null());
+                    }
+                }
+                assert_eq!(&wire["data"]["derived"]["choice_presentation"], expected);
+                assert_eq!(
+                    serde_json::to_value(decoded.choice_presentation).unwrap(),
+                    *expected
+                );
+            }
+            if casualty {
+                assert!(
+                    matches!(&state.waiting_for, WaitingFor::OptionalCostChoice {pending_cast,..} if pending_cast.ability.context.additional_cost_paid)
+                );
+                continue;
+            }
+            if multikicker {
+                submit(
+                    &mut session,
+                    controller,
+                    GameAction::DecideOptionalCost { index: 1 },
+                )
+                .unwrap();
+                for seat in [P0, P1] {
+                    submit(&mut session, seat, GameAction::PassPriority).unwrap();
+                }
+                let resolved = &session.state;
+                assert!(resolved.pending_cast.is_none());
+                assert!(resolved.stack.is_empty());
+                assert_eq!(resolved.waiting_for, WaitingFor::Priority { player: P0 });
+                let chalice = &resolved.objects[&object_id];
+                assert_eq!(chalice.zone, Zone::Battlefield);
+                // CR 702.33d: Chalice counts the one declared kick on entry.
+                assert_eq!(
+                    chalice
+                        .counters(Reader::Outside)
+                        .get(&CounterType::Generic("charge".into())),
+                    Some(&1)
+                );
+                continue;
+            }
+            for action in [
+                GameAction::DecideOptionalCost { index: 0 },
+                GameAction::DecideOptionalCost { index: 1 },
+                GameAction::CancelCast,
+            ] {
+                session.state = state.clone();
+                let other = if controller == P0 { P1 } else { P0 };
+                assert_eq!(
+                    submit(&mut session, other, action.clone()),
+                    Err(ActionRejectionCode::WrongPlayer)
+                );
+                assert_eq!(session.state.waiting_for, state.waiting_for);
+                submit(&mut session, controller, action.clone()).unwrap();
+                let accepted = matches!(action, GameAction::DecideOptionalCost { index: 0 });
+                let bound =
+                    if name == "Blood Beckoning" && !matches!(action, GameAction::CancelCast) {
+                        let selected: Vec<_> = targets[..=usize::from(accepted)]
+                            .iter()
+                            .copied()
+                            .map(TargetRef::Object)
+                            .collect();
+                        submit(
+                            &mut session,
+                            controller,
+                            GameAction::SelectTargets {
+                                targets: selected.clone(),
+                            },
+                        )
+                        .unwrap();
+                        selected
+                    } else if name == "Burst Lightning" {
+                        vec![TargetRef::Player(P1)]
+                    } else {
+                        vec![]
+                    };
+                let fork = &session.state;
+                for player in &fork.players {
+                    let (wire, decoded) = sent_frame(fork, player.id);
+                    assert!(wire["data"]["derived"].get("choice_presentation").is_none());
+                    assert!(decoded.choice_presentation.is_none());
+                }
+                assert_eq!(fork.waiting_for, WaitingFor::Priority { player: P0 });
+                assert!(fork.pending_cast.is_none());
+                let spell = &fork.objects[&object_id];
+                if matches!(action, GameAction::CancelCast) {
+                    assert_eq!(spell.zone, Zone::Hand);
+                    assert!(spell.kickers_paid.is_empty());
+                    assert!(fork.stack.is_empty());
+                    continue;
+                }
+                let expected: &[_] =
+                    match (name == "Archangel of Wrath", accepted && fixed.is_none()) {
+                        (true, true) => &[First, Second],
+                        (true, false) | (false, true) => &[First],
+                        (false, false) => &[],
+                    };
+                assert_eq!(spell.zone, Zone::Stack);
+                assert_eq!(spell.kickers_paid, expected);
+                assert_eq!(fork.stack.len(), 1);
+                let entry = &fork.stack[0];
+                assert_eq!(entry.source_id, object_id);
+                let StackEntryKind::Spell {
+                    ability,
+                    actual_mana_spent,
+                    ..
+                } = &entry.kind
+                else {
+                    panic!("expected spell")
+                };
+                if let Some((_, _, origin, yes, no)) = fixed {
+                    assert_eq!(*actual_mana_spent, if accepted { yes } else { no });
+                    if origin == engine::types::ability::AdditionalCostOrigin::Other {
+                        assert!(ability.is_some(), "draw spell has an ability");
+                    }
+                    if let Some(resolved) = ability {
+                        assert_eq!(
+                            resolved.context.additional_cost_payments,
+                            spell.additional_cost_payments
+                        );
+                    }
+                    assert_eq!(spell.additional_cost_payments.len(), usize::from(accepted));
+                    if accepted {
+                        assert_eq!(
+                            spell.additional_cost_payments[0],
+                            engine::types::ability::AdditionalCostInstancePayment::new(origin, 1)
+                        );
+                    }
+                }
+                if let Some(ability) = ability {
+                    assert_eq!(ability.context.kickers_paid, expected);
+                }
+                assert_eq!(
+                    ability.as_ref().map_or(&[][..], |a| a.targets.as_slice()),
+                    bound
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entry_payment_survives_only_the_choosers_state_update() {
+        let db = engine::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(engine::types::phase::Phase::PreCombatMain);
+        let object_id =
+            scenario.add_real_card(P0, "Steam Vents", engine::types::zones::Zone::Hand, &db);
+        let mut runner = scenario.build();
+        let card_id = runner.state().objects[&object_id].card_id;
+        runner
+            .act(GameAction::PlayLand { object_id, card_id })
+            .unwrap();
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::ReplacementChoice { player: P0, .. }
+        ));
+        let (wire, derived) = sent_frame(runner.state(), P0);
+        let prompt = &wire["data"]["derived"]["choice_presentation"];
+        assert_eq!(prompt["question"]["type"], "PayLifeForEntry");
+        assert_eq!(prompt["source"]["name"], "Steam Vents");
+        assert_eq!(prompt["outcomes"][0]["label"]["life"]["after"], 18);
+        assert_eq!(
+            serde_json::to_value(derived.choice_presentation.unwrap()).unwrap(),
+            *prompt
+        );
+        let (wire, derived) = sent_frame(runner.state(), P1);
+        assert!(wire["data"]["derived"].get("choice_presentation").is_none());
+        assert!(derived.choice_presentation.is_none());
+    }
+
+    #[test]
+    fn bident_choice_survives_a_state_update_only_for_the_choosing_seat() {
+        use engine::game::combat::AttackTarget;
+        use engine::types::phase::Phase;
+        use engine::types::zones::Zone;
+
+        let db = engine::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+        let mut scenario = GameScenario::new();
+        scenario
+            .at_phase(Phase::PreCombatMain)
+            .with_library_top(P0, &["Island", "Forest"]);
+        scenario.add_real_card(P0, "Bident of Thassa", Zone::Battlefield, &db);
+        let bears = scenario.add_real_card(P0, "Grizzly Bears", Zone::Battlefield, &db);
+        let mut runner = scenario.build();
+        engine::game::install_card_db(runner.state_mut(), std::sync::Arc::new(db));
+        runner.advance_to_combat();
+        runner
+            .declare_attackers(&[(bears, AttackTarget::Player(P1))])
+            .unwrap();
+        runner.advance_to_phase(Phase::DeclareBlockers);
+        if matches!(
+            runner.state().waiting_for,
+            WaitingFor::DeclareBlockers { .. }
+        ) {
+            runner.declare_blockers(&[]).unwrap();
+        }
+        runner.combat_damage();
+        runner.advance_until_stack_empty();
+        assert_eq!(runner.life(P1), 18);
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::OptionalEffectChoice { player: P0, .. }
+        ));
+
+        let (wire, derived) = sent_frame(runner.state(), P0);
+        let prompt = &wire["data"]["derived"]["choice_presentation"];
+        assert_eq!(
+            serde_json::to_value(derived.choice_presentation.unwrap()).unwrap(),
+            *prompt
+        );
+        assert_eq!(prompt["rules_text"]["highlighted"], "you may draw a card.");
+        assert_eq!(prompt["question"]["type"], "DrawCards");
+        assert_eq!(prompt["outcomes"][0]["label"], prompt["question"]);
+        assert_eq!(prompt["outcomes"][1]["label"]["type"], "DontDraw");
+        assert_eq!(prompt["default_answer"]["type"], "Accept");
+        for index in [0, 1] {
+            assert_eq!(prompt["outcomes"][index]["tone"], "neutral");
+        }
+        for key in ["done_steps", "later_steps"] {
+            assert_eq!(prompt[key], serde_json::json!([]));
+        }
+        assert!(!wire.to_string().contains("printed_clause"));
+        let (wire, derived) = sent_frame(runner.state(), P1);
+        assert!(derived.choice_presentation.is_none());
+        assert!(wire["data"]["derived"].get("choice_presentation").is_none());
+        assert!(!wire.to_string().contains("printed_clause"));
+        let top = runner.state().library_of(P0)[0];
+        runner
+            .act(GameAction::DecideOptionalEffect { accept: true })
+            .unwrap();
+        assert!(runner.state().players[0].hand.contains(&top));
+    }
+
+    #[test]
+    fn ponder_choice_survives_a_state_update_only_for_the_choosing_seat() {
+        use engine::game::derived_views::ChoiceOutcomeTone;
+        use engine::types::game_state::AutoMayChoice;
+
+        let db = engine::database::card_db::CardDatabase::from_integration_fixture().unwrap();
+        let mut scenario = GameScenario::new();
+        scenario
+            .at_phase(engine::types::phase::Phase::PreCombatMain)
+            .with_library_top(P0, &["Forest", "Island", "Mountain", "Plains"]);
+        let ponder = scenario.add_real_card(P0, "Ponder", engine::types::zones::Zone::Hand, &db);
+        scenario.add_basic_land(P0, engine::types::mana::ManaColor::Blue);
+        let mut runner = scenario.build();
+        engine::game::install_card_db(runner.state_mut(), std::sync::Arc::new(db));
+        runner.cast(ponder).commit();
+        runner.advance_until_stack_empty();
+        let WaitingFor::DigChoice { cards, .. } = &runner.state().waiting_for else {
+            panic!("expected to arrange Ponder's cards");
+        };
+        let cards = cards.iter().rev().copied().collect();
+        runner.act(GameAction::SelectCards { cards }).unwrap();
+        assert!(matches!(
+            runner.state().waiting_for,
+            WaitingFor::OptionalEffectChoice { player: P0, .. }
+        ));
+
+        let (wire, derived) = sent_frame(runner.state(), P0);
+        let prompt = &wire["data"]["derived"]["choice_presentation"];
+        assert_eq!(
+            prompt["done_steps"],
+            serde_json::json!([{"type":"LookAtTop","library":{"type":"You"},"count":3}])
+        );
+        assert_eq!(
+            prompt["question"],
+            serde_json::json!({"type":"ShuffleLibrary","library":{"type":"You"}})
+        );
+        assert_eq!(
+            prompt["later_steps"],
+            serde_json::json!([{"type":"Draw","player":{"type":"You"},"count":1}])
+        );
+        assert_eq!(prompt["rules_text"]["highlighted"], "You may shuffle.");
+        assert!(!wire.to_string().contains("printed_clause"));
+        assert_eq!(prompt["default_answer"]["type"], "Decline");
+        assert_eq!(prompt["outcomes"][0]["tone"], "safe");
+        assert_eq!(prompt["outcomes"][1]["tone"], "discards");
+        let choice = derived.choice_presentation.unwrap();
+        assert_eq!(
+            serde_json::to_value(&choice.done_steps).unwrap(),
+            prompt["done_steps"]
+        );
+        assert_eq!(
+            serde_json::to_value(&choice.later_steps).unwrap(),
+            prompt["later_steps"]
+        );
+        assert_eq!(choice.rules_text.unwrap().highlighted, "You may shuffle.");
+        assert_eq!(choice.default_answer, Some(AutoMayChoice::Decline));
+        assert_eq!(choice.outcomes[0].tone, ChoiceOutcomeTone::Safe);
+        assert_eq!(choice.outcomes[1].tone, ChoiceOutcomeTone::Discards);
+
+        let (wire, derived) = sent_frame(runner.state(), P1);
+        assert!(wire["data"]["derived"].get("choice_presentation").is_none());
+        assert!(derived.choice_presentation.is_none());
     }
 
     /// CR 732.2c: a real shortened pre-cast shortcut (Witherbloom Apprentice and
@@ -54394,5 +61471,874 @@ mod auto_pass_refusal_wire_tests {
                 "{viewer:?}"
             );
         }
+    }
+}
+
+/// A seat that is out of a game still being played has no reconnect grace to
+/// run out: its absence ends nothing for the players still in.
+#[cfg(test)]
+mod eliminated_seat_grace_tests {
+    use super::issue_4548_full_create_tests::{
+        recv_server_message as recv_unbounded, send_test_message, spawn_full_mode_server,
+    };
+    use super::*;
+    use engine::types::format::FormatConfig;
+    use engine::types::match_config::{MatchConfig, MatchPhase, MatchType};
+    use server_core::protocol::{
+        AiSeatRequest, ClientMessage, DeckChoice, DeckData, ServerMessage,
+    };
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+    /// Fails the test, naming `what` never came, instead of letting it hang.
+    async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+    }
+
+    async fn recv_server_message<S>(socket: &mut WebSocketStream<S>) -> ServerMessage
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        within("a server message", recv_unbounded(socket)).await
+    }
+
+    struct Table {
+        url: String,
+        server: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+        app: AppState,
+        code: String,
+        /// The human seats, in seat order from seat 0.
+        sockets: Vec<Option<Ws>>,
+        reconnects: Vec<ClientMessage>,
+    }
+
+    /// A started game of `seats` seats, the last `ai` of them AI, with every
+    /// human seat attached.
+    async fn table(seats: u8, ai: u8, format_config: Option<FormatConfig>) -> Table {
+        match_table(seats, ai, format_config, Default::default()).await
+    }
+
+    async fn match_table(
+        seats: u8,
+        ai: u8,
+        format_config: Option<FormatConfig>,
+        match_config: MatchConfig,
+    ) -> Table {
+        let (url, server, dir, app) = spawn_full_mode_server().await;
+        let mut host = within(
+            "a socket",
+            game_submission_tests::connect_and_hello(url.clone()),
+        )
+        .await;
+        send_test_message(
+            &mut host,
+            &ClientMessage::CreateGameWithSettings {
+                deck: DeckData::default(),
+                display_name: "Host".to_string(),
+                public: false,
+                password: None,
+                timer_seconds: None,
+                player_count: seats,
+                match_config,
+                ai_seats: (seats - ai..seats)
+                    .map(|seat_index| AiSeatRequest {
+                        seat_index,
+                        difficulty: phase_ai::config::AiDifficulty::Easy,
+                        deck_name: None,
+                        deck: Some(DeckChoice::DeckList(Box::default())),
+                    })
+                    .collect(),
+                format_config,
+                room_name: None,
+                host_peer_id: None,
+                draft_metadata: None,
+                start_when_full: true,
+                ranked: false,
+                requested_code: None,
+                booster_pack_pool: None,
+            },
+            false,
+        )
+        .await;
+        let (code, full_key) = loop {
+            match recv_server_message(&mut host).await {
+                ServerMessage::GameCreated {
+                    game_code,
+                    full_key,
+                    ..
+                } => break (game_code, full_key.expect("Full key")),
+                ServerMessage::Error { message, .. } => panic!("create: {message}"),
+                _ => {}
+            }
+        };
+        let mut sockets = vec![Some(host)];
+        for seat in 1..seats - ai {
+            let mut guest = within(
+                "a socket",
+                game_submission_tests::connect_and_hello(url.clone()),
+            )
+            .await;
+            send_test_message(
+                &mut guest,
+                &ClientMessage::JoinGameWithPassword {
+                    game_code: code.clone(),
+                    deck: DeckData::default(),
+                    display_name: format!("Guest {seat}"),
+                    password: None,
+                    reservation_token: None,
+                },
+                false,
+            )
+            .await;
+            loop {
+                match recv_server_message(&mut guest).await {
+                    ServerMessage::SessionAttached { .. } | ServerMessage::GameStarted { .. } => {
+                        break
+                    }
+                    ServerMessage::Error { message, .. } => panic!("join: {message}"),
+                    _ => {}
+                }
+            }
+            sockets.push(Some(guest));
+        }
+        let reconnects = lock_session(&app.sessions, &code)
+            .await
+            .expect("session")
+            .player_tokens
+            .iter()
+            .map(|player_token| ClientMessage::Reconnect {
+                game_code: code.clone(),
+                player_token: player_token.clone(),
+                full_key: full_key.clone(),
+            })
+            .collect();
+        let table = Table {
+            url,
+            server,
+            _dir: dir,
+            app,
+            code,
+            sockets,
+            reconnects,
+        };
+        table.until(|session| session.game_started).await;
+        table
+    }
+
+    impl Table {
+        async fn until(&self, holds: impl Fn(&GameSession) -> bool) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let done = holds(
+                        &lock_session(&self.app.sessions, &self.code)
+                            .await
+                            .expect("session"),
+                    );
+                    if done {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the table reaches the awaited state");
+        }
+
+        async fn send(&mut self, seat: usize, message: ClientMessage) {
+            let socket = self.sockets[seat].as_mut().expect("seated");
+            send_test_message(socket, &message, false).await;
+        }
+
+        async fn concede(&mut self, seat: usize) {
+            let player_id = PlayerId(seat as u8);
+            self.send(
+                seat,
+                ClientMessage::Action {
+                    action: GameAction::Concede { player_id },
+                },
+            )
+            .await;
+            self.until(|session| session.state.players[seat].is_eliminated)
+                .await;
+        }
+
+        /// The seat loses by the engine's own elimination.
+        async fn lose(&self, seat: usize) {
+            let mut session = lock_session(&self.app.sessions, &self.code)
+                .await
+                .expect("session");
+            engine::game::elimination::eliminate_player(
+                &mut session.state,
+                PlayerId(seat as u8),
+                engine::types::events::LossReason::LifeTotal,
+                &mut Vec::new(),
+            );
+            assert!(session.state.players[seat].is_eliminated);
+            // A played action re-binds the waiting decision afterwards; this
+            // direct call skips it, so a seat that held the decision would
+            // leave it unbound.
+            let interaction = session.state.interaction_session_id.clone();
+            engine::game::interaction::bind_interaction_authority(
+                &mut session.state,
+                interaction.expect("a started game is bound"),
+            )
+            .expect("rebinds");
+        }
+
+        async fn close(&mut self, seat: usize) {
+            self.sockets[seat] = None;
+            self.until(|session| !session.connected[seat]).await;
+        }
+
+        async fn lapsed(&self, seat: usize) -> bool {
+            matches!(
+                self.app.sessions.lock().await.reconnect.reconnect_verdict(
+                    &self.code,
+                    PlayerId(seat as u8),
+                    Instant::now(),
+                ),
+                server_core::reconnect::ReconnectResult::Expired
+            )
+        }
+
+        /// Run `seat`'s grace out, where it has one.
+        async fn lapse(&self, seat: usize) {
+            let mut registry = self.app.sessions.lock().await;
+            let player = PlayerId(seat as u8);
+            if registry.reconnect.is_disconnected(&self.code, player) {
+                registry.reconnect.record_disconnect(
+                    &self.code,
+                    player,
+                    Duration::from_secs(120),
+                    Instant::now() - Duration::from_secs(200),
+                );
+            }
+        }
+
+        async fn sweep(&self) {
+            let app = &self.app;
+            let sweep = sweep_full_disconnect_expiry(
+                &app.sessions,
+                &app.connections,
+                &app.game_spectators,
+                &app.lobby,
+                &app.lobby_subscribers,
+                &app.game_db,
+                &app.tournament_hosting,
+                None,
+            );
+            within("the sweep", sweep).await;
+        }
+
+        async fn running(&self) -> bool {
+            self.app.sessions.lock().await.contains_game(&self.code)
+        }
+
+        /// Keeps the present position for seat 0 to take back.
+        async fn takeback_point(&self) {
+            lock_session(&self.app.sessions, &self.code)
+                .await
+                .expect("session")
+                .push_takeback_snapshot(PlayerId(0));
+        }
+
+        /// Seat 0 asks to take the last play back and `voters` agree, which
+        /// puts the seats of `revived` back in the game.
+        async fn take_back(&mut self, voters: &[usize], revived: &[usize]) {
+            self.send(0, ClientMessage::RequestTakeback(None)).await;
+            self.until(|session| session.pending_takeback_message().is_some())
+                .await;
+            for &seat in voters {
+                self.send(seat, ClientMessage::RespondTakeback { approve: true })
+                    .await;
+            }
+            self.until(|session| {
+                revived
+                    .iter()
+                    .all(|&seat| !session.state.players[seat].is_eliminated)
+            })
+            .await;
+            self.takeback_settled().await;
+        }
+
+        /// Waits until the takeback's handler and its save have let go of the
+        /// game: a sweep passes over a game that is held. The save is asked
+        /// for before the resolution is sent.
+        async fn takeback_settled(&mut self) {
+            let socket = self.sockets[0].as_mut().expect("seated");
+            while !matches!(
+                recv_server_message(socket).await,
+                ServerMessage::TakebackResolved { .. }
+            ) {}
+            within("the save", async {
+                while self.app.game_db.full_saves.pending_games() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            drop(lock_session(&self.app.sessions, &self.code).await);
+        }
+
+        /// Whether a lapse may end the game now.
+        async fn may_end(&self) -> bool {
+            let session = lock_session(&self.app.sessions, &self.code)
+                .await
+                .expect("session");
+            let mgr = self.app.sessions.lock().await;
+            a_seat_still_in_has_lapsed(&mgr.reconnect, &session, Instant::now())
+        }
+
+        /// Sets `seat`'s record as left `seconds` ago.
+        async fn left(&self, seat: usize, seconds: u64) {
+            self.app.sessions.lock().await.reconnect.restart_grace(
+                &self.code,
+                PlayerId(seat as u8),
+                Instant::now() - Duration::from_secs(seconds),
+            );
+        }
+
+        /// The waiting notices `seat` is sent, as (absent seat, seconds).
+        async fn waits(&mut self, seat: usize) -> Vec<(usize, u32)> {
+            self.drain(seat)
+                .await
+                .into_iter()
+                .filter_map(|message| match message {
+                    ServerMessage::OpponentDisconnected {
+                        player: Some(player),
+                        grace_seconds,
+                        ..
+                    } => Some((usize::from(player.0), grace_seconds)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Restarts the server from the persisted game.
+        async fn restart(&self) {
+            let (persisted, runtime) = {
+                let mut session = lock_session(&self.app.sessions, &self.code)
+                    .await
+                    .expect("session");
+                (session.to_persisted(), session.full_runtime.take())
+            };
+            let mut restored = GameSession::from_persisted(
+                persisted,
+                &Arc::new(CardDatabase::default()),
+                &ComboTable::default(),
+            )
+            .expect("restores");
+            assert!(
+                restored.takeback.history().next().is_none(),
+                "a play from before the restart cannot be taken back"
+            );
+            restored.full_runtime = runtime;
+            {
+                let mut mgr = self.app.sessions.lock().await;
+                *mgr = SessionManager::new();
+                mgr.restore_session(restored).expect("registers");
+                let mut lobby = self.app.lobby.lock().await;
+                publish_restored_full_session(&mut mgr, lobby.lobby_mut(), &self.code);
+            }
+            self.app.connections.lock().await.clear();
+        }
+
+        async fn has_timer(&self, seat: usize) -> bool {
+            self.app
+                .sessions
+                .lock()
+                .await
+                .reconnect
+                .is_disconnected(&self.code, PlayerId(seat as u8))
+        }
+
+        /// Every message `seat` is sent until its socket falls quiet. A ping's
+        /// answer would not mark the end: it can overtake queued broadcasts.
+        async fn drain(&mut self, seat: usize) -> Vec<ServerMessage> {
+            let socket = self.sockets[seat].as_mut().expect("seated");
+            let mut seen = Vec::new();
+            while let Ok(message) =
+                tokio::time::timeout(Duration::from_millis(500), recv_server_message(socket)).await
+            {
+                seen.push(message);
+            }
+            seen
+        }
+
+        /// A new socket's return to `seat`: whether it was attached.
+        async fn returns(&mut self, seat: usize) -> bool {
+            let mut socket = within(
+                "a socket",
+                game_submission_tests::connect_and_hello(self.url.clone()),
+            )
+            .await;
+            send_test_message(&mut socket, &self.reconnects[seat], false).await;
+            let attached = loop {
+                match recv_server_message(&mut socket).await {
+                    ServerMessage::SessionAttached { .. } | ServerMessage::GameStarted { .. } => {
+                        break true
+                    }
+                    ServerMessage::Error { .. } => break false,
+                    _ => {}
+                }
+            };
+            self.sockets[seat] = attached.then_some(socket);
+            attached
+        }
+    }
+
+    fn names_an_absence(messages: &[ServerMessage]) -> bool {
+        messages
+            .iter()
+            .any(|message| matches!(message, ServerMessage::OpponentDisconnected { .. }))
+    }
+
+    fn says_it_is_back(messages: &[ServerMessage]) -> bool {
+        messages
+            .iter()
+            .any(|message| matches!(message, ServerMessage::OpponentReconnected { .. }))
+    }
+
+    #[tokio::test]
+    async fn a_conceded_seat_that_leaves_does_not_end_the_game() {
+        let mut t = table(4, 0, None).await;
+        t.concede(1).await;
+        t.close(1).await;
+        t.lapse(1).await;
+        t.sweep().await;
+        assert!(t.running().await, "three players are still in");
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_seat_that_lost_and_leaves_does_not_end_the_game() {
+        let mut t = table(4, 0, None).await;
+        t.lose(2).await;
+        t.close(2).await;
+        t.lapse(2).await;
+        t.sweep().await;
+        assert!(t.running().await, "three players are still in");
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_seat_knocked_out_while_away_stops_running_out() {
+        let mut t = table(4, 0, None).await;
+        t.close(2).await;
+        assert!(t.has_timer(2).await, "reach guard: a living seat is timed");
+        t.lose(2).await;
+        t.lapse(2).await;
+        t.sweep().await;
+        assert!(t.running().await, "three players are still in");
+        assert!(!t.lapsed(2).await, "its grace no longer runs out");
+        t.server.abort();
+    }
+
+    /// The part left as it is: a seat still in the game that lapses ends it,
+    /// whatever else lapsed with it.
+    #[tokio::test]
+    async fn a_living_seat_that_lapses_still_ends_the_game() {
+        let mut t = table(4, 0, None).await;
+        t.concede(1).await;
+        t.close(1).await;
+        t.close(2).await;
+        t.lapse(1).await;
+        t.lapse(2).await;
+        t.sweep().await;
+        assert!(!t.running().await);
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_out_seat_lapsing_leaves_a_living_absence_running() {
+        let mut t = table(4, 0, None).await;
+        t.concede(1).await;
+        t.close(1).await;
+        t.close(2).await;
+        t.lapse(1).await;
+        t.sweep().await;
+        assert!(t.running().await, "seat 2 is still inside its grace");
+        assert!(t.has_timer(2).await, "and is still timed");
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_an_out_seat_ends_nothing() {
+        let t = table(4, 0, None).await;
+        t.lose(1).await;
+        t.restart().await;
+        assert!(t.has_timer(2).await, "reach guard: the restore times seats");
+        t.lapse(1).await;
+        t.sweep().await;
+        assert!(
+            t.running().await,
+            "the seats still in are inside their grace"
+        );
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_out_seat_is_not_reported_as_awaited() {
+        let mut t = table(4, 0, None).await;
+        t.concede(1).await;
+        t.drain(0).await;
+        t.close(1).await;
+        assert!(!names_an_absence(&t.drain(0).await));
+        t.close(2).await;
+        assert!(
+            names_an_absence(&t.drain(0).await),
+            "reach guard: a living seat's absence is announced"
+        );
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_out_seat_can_return_to_watch_after_the_grace() {
+        for swept in [false, true] {
+            let mut t = table(4, 0, None).await;
+            t.concede(1).await;
+            t.close(1).await;
+            t.lapse(1).await;
+            if swept {
+                t.sweep().await;
+                assert!(t.running().await, "three players are still in");
+            }
+            assert!(t.returns(1).await, "swept before the return: {swept}");
+            t.server.abort();
+        }
+    }
+
+    /// A seat that drops and is then knocked out: the others are told to stop
+    /// waiting and play on, however long it stays away.
+    #[tokio::test]
+    async fn the_table_plays_on_after_a_dropped_seat_is_knocked_out() {
+        let mut t = table(4, 0, None).await;
+        t.close(2).await;
+        assert!(names_an_absence(&t.drain(0).await), "reach guard");
+        t.lose(2).await;
+        t.sweep().await;
+        for seat in [0, 1, 3] {
+            assert!(says_it_is_back(&t.drain(seat).await), "seat {seat}");
+        }
+        // Three times the grace goes by.
+        for _ in 0..3 {
+            t.lapse(2).await;
+            t.sweep().await;
+            assert!(t.running().await, "three players are still in");
+        }
+        let (actor, action, before) = {
+            let session = lock_session(&t.app.sessions, &t.code)
+                .await
+                .expect("session");
+            (
+                session.state.waiting_for.acting_players()[0],
+                engine::ai_support::legal_actions(&session.state)[0].clone(),
+                session.state_revision,
+            )
+        };
+        t.send(usize::from(actor.0), ClientMessage::Action { action })
+            .await;
+        t.until(|session| session.state_revision > before).await;
+        for seat in [0, 1, 3] {
+            assert!(!names_an_absence(&t.drain(seat).await), "seat {seat}");
+        }
+        t.server.abort();
+    }
+
+    /// With nobody but AI left in, the grace that reclaims the game still runs.
+    #[tokio::test]
+    async fn a_game_with_only_ai_left_in_is_still_reclaimed() {
+        let mut t = table(4, 3, None).await;
+        t.lose(0).await;
+        t.close(0).await;
+        t.lapse(0).await;
+        t.sweep().await;
+        assert!(!t.running().await);
+        t.server.abort();
+    }
+
+    /// A team game is over when a team loses, so an eliminated seat's grace is
+    /// left as it was.
+    #[tokio::test]
+    async fn a_finished_team_game_is_still_reclaimed() {
+        let mut t = table(4, 0, Some(FormatConfig::two_headed_giant())).await;
+        t.lose(1).await;
+        t.close(1).await;
+        t.lapse(1).await;
+        t.sweep().await;
+        assert!(!t.running().await);
+        t.server.abort();
+    }
+
+    /// Between the games of a match the loser of the last one is still to
+    /// sideboard: their absence is announced and ends the match as before.
+    #[tokio::test]
+    async fn a_match_loser_who_leaves_between_games_is_still_timed() {
+        let mut t = match_table(
+            2,
+            0,
+            None,
+            MatchConfig {
+                match_type: MatchType::Bo3,
+                ..Default::default()
+            },
+        )
+        .await;
+        t.concede(1).await;
+        t.until(|session| session.state.match_phase == MatchPhase::BetweenGames)
+            .await;
+        t.drain(0).await;
+        t.close(1).await;
+        assert!(names_an_absence(&t.drain(0).await));
+        t.lapse(1).await;
+        t.sweep().await;
+        assert!(!t.running().await);
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn the_table_stops_waiting_for_a_seat_knocked_out_while_away() {
+        let mut t = table(4, 0, None).await;
+        t.close(2).await;
+        assert!(names_an_absence(&t.drain(0).await), "reach guard");
+        t.sweep().await;
+        assert!(!says_it_is_back(&t.drain(0).await), "still in the game");
+        t.lose(2).await;
+        t.sweep().await;
+        assert!(says_it_is_back(&t.drain(0).await));
+        t.sweep().await;
+        assert!(!says_it_is_back(&t.drain(0).await), "told once");
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_out_seat_does_not_clear_the_wait_for_a_seat_still_in() {
+        let mut t = table(4, 0, None).await;
+        t.close(3).await;
+        t.close(2).await;
+        t.drain(0).await;
+        t.lose(2).await;
+        t.sweep().await;
+        assert!(
+            !says_it_is_back(&t.drain(0).await),
+            "seat 3 is still awaited"
+        );
+        assert!(t.returns(2).await);
+        assert!(!says_it_is_back(&t.drain(0).await));
+        assert!(t.returns(3).await);
+        assert!(says_it_is_back(&t.drain(0).await), "reach guard");
+        t.server.abort();
+    }
+
+    /// A seat that was already out when it left raised no wait, so none is
+    /// called off.
+    #[tokio::test]
+    async fn a_seat_already_out_when_it_leaves_says_nothing() {
+        let mut t = table(4, 0, None).await;
+        t.concede(1).await;
+        t.drain(0).await;
+        t.close(1).await;
+        t.sweep().await;
+        let seen = t.drain(0).await;
+        assert!(!names_an_absence(&seen) && !says_it_is_back(&seen));
+        t.server.abort();
+    }
+
+    /// An AI seat has no socket to wait for, as after a restart.
+    #[tokio::test]
+    async fn an_ai_seat_without_a_socket_does_not_hold_the_wait() {
+        let mut t = table(4, 1, None).await;
+        lock_session(&t.app.sessions, &t.code)
+            .await
+            .expect("session")
+            .connected[3] = false;
+        t.close(2).await;
+        t.drain(0).await;
+        t.lose(2).await;
+        t.sweep().await;
+        assert!(says_it_is_back(&t.drain(0).await));
+        t.server.abort();
+    }
+
+    /// The sweep reads who has lapsed again when it decides, so a record that
+    /// went between its observation and its decision ends nothing.
+    /// A takeback can put an absent seat back in. The others are then told
+    /// once that they are waiting, with the time the server will act on,
+    /// whether it left before or after the knockout and whether or not the
+    /// sweep had already stood it down.
+    #[tokio::test]
+    async fn a_takeback_that_revives_an_absent_seat_shows_its_countdown() {
+        for (left_first, swept) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("left first: {left_first}, swept: {swept}");
+            let mut t = table(4, 0, None).await;
+            t.takeback_point().await;
+            if left_first {
+                t.close(3).await;
+            }
+            t.lose(3).await;
+            if !left_first {
+                t.close(3).await;
+            }
+            if swept {
+                t.sweep().await;
+            }
+            t.take_back(&[1, 2], &[3]).await;
+            for seat in [0, 1, 2] {
+                t.drain(seat).await;
+            }
+            t.left(3, 70).await;
+            t.sweep().await;
+            for seat in [0, 1, 2] {
+                let waits = t.waits(seat).await;
+                assert!(
+                    matches!(waits[..], [(3, 45..=50)]),
+                    "{case}, seat {seat}: {waits:?}"
+                );
+            }
+            t.sweep().await;
+            assert!(t.waits(0).await.is_empty(), "{case}: told once");
+            // Fifty seconds were announced: still running with some left, and
+            // over once they are gone.
+            t.left(3, 110).await;
+            t.sweep().await;
+            assert!(t.running().await, "{case}");
+            t.left(3, 130).await;
+            t.sweep().await;
+            assert!(!t.running().await, "{case}");
+            t.server.abort();
+        }
+    }
+
+    /// The pass that ends games can reach one before the pass that tells the
+    /// table: a revived seat's lapse waits for the telling.
+    #[tokio::test]
+    async fn a_revived_seat_ends_nothing_before_the_table_is_told() {
+        let mut t = table(4, 0, None).await;
+        t.takeback_point().await;
+        t.lose(3).await;
+        t.close(3).await;
+        t.take_back(&[1, 2], &[3]).await;
+        t.drain(0).await;
+        t.left(3, 200).await;
+        assert!(t.lapsed(3).await, "reach guard");
+        assert!(!t.may_end().await, "the table has not been told");
+        stand_down_out_seats(&t.app.sessions, &t.app.connections).await;
+        assert_eq!(t.waits(0).await, [(3, 0)]);
+        assert!(t.may_end().await, "and now it has");
+        t.sweep().await;
+        assert!(!t.running().await);
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_revived_seat_knocked_out_again_is_stood_down_again() {
+        let mut t = table(4, 0, None).await;
+        t.takeback_point().await;
+        t.lose(3).await;
+        t.close(3).await;
+        t.sweep().await;
+        t.take_back(&[1, 2], &[3]).await;
+        t.sweep().await;
+        assert!(names_an_absence(&t.drain(0).await), "reach guard");
+        t.lose(3).await;
+        t.sweep().await;
+        assert!(says_it_is_back(&t.drain(0).await));
+        t.sweep().await;
+        assert!(!says_it_is_back(&t.drain(0).await), "told once");
+        t.lapse(3).await;
+        t.sweep().await;
+        assert!(t.running().await, "three players are still in");
+        t.server.abort();
+    }
+
+    /// The soonest deadline is named last, so a client holding one notice
+    /// shows the one the game would end on.
+    #[tokio::test]
+    async fn a_takeback_that_revives_several_absent_seats_names_each() {
+        let mut t = table(4, 0, None).await;
+        t.takeback_point().await;
+        for seat in [2, 3] {
+            t.lose(seat).await;
+            t.close(seat).await;
+        }
+        t.take_back(&[1], &[2, 3]).await;
+        t.drain(0).await;
+        t.left(2, 30).await;
+        t.left(3, 70).await;
+        t.sweep().await;
+        let waits = t.waits(0).await;
+        assert!(
+            matches!(waits[..], [(2, 85..=90), (3, 45..=50)]),
+            "{waits:?}"
+        );
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_revived_seat_that_returns_is_no_longer_awaited() {
+        for told in [false, true] {
+            let mut t = table(4, 0, None).await;
+            t.takeback_point().await;
+            t.lose(3).await;
+            t.close(3).await;
+            t.sweep().await;
+            t.take_back(&[1, 2], &[3]).await;
+            if told {
+                t.sweep().await;
+                assert!(names_an_absence(&t.drain(0).await), "reach guard");
+            }
+            t.drain(0).await;
+            assert!(t.returns(3).await);
+            assert!(says_it_is_back(&t.drain(0).await), "told: {told}");
+            t.sweep().await;
+            assert!(!names_an_absence(&t.drain(0).await), "told: {told}");
+            assert!(!t.has_timer(3).await && t.running().await);
+            t.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_a_revived_seat_is_timed_like_any_other() {
+        let mut t = table(4, 0, None).await;
+        t.takeback_point().await;
+        t.lose(3).await;
+        t.close(3).await;
+        t.sweep().await;
+        t.take_back(&[1, 2], &[3]).await;
+        t.restart().await;
+        t.sweep().await;
+        assert!(t.running().await && !t.lapsed(3).await);
+        t.lapse(3).await;
+        t.sweep().await;
+        assert!(!t.running().await);
+        t.server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_return_after_the_sweep_looked_ends_nothing() {
+        let mut t = table(4, 0, None).await;
+        t.close(2).await;
+        t.lapse(2).await;
+        let expired = observe_expired_disconnects(&*t.app.sessions.lock().await);
+        assert_eq!(expired.len(), 1, "reach guard");
+        t.app
+            .sessions
+            .lock()
+            .await
+            .reconnect
+            .consume(&t.code, PlayerId(2));
+        let terminals = prepare_disconnect_terminals(
+            &t.app.sessions,
+            &t.app.game_db,
+            &t.app.tournament_hosting,
+            &expired,
+            &HashMap::new(),
+        )
+        .await;
+        assert!(terminals.prepared.is_empty());
+        t.server.abort();
     }
 }

@@ -1,3 +1,4 @@
+use crate::game::object_reads::Reader;
 use std::collections::{HashSet, VecDeque};
 
 use crate::game::filter::{matches_target_filter_including_phased_out, FilterContext};
@@ -14,8 +15,8 @@ use crate::types::format::GameFormat;
 use crate::types::game_state::{
     AutoPassMode, EmptyPoolLifeLossCause, ExtraPhase, ExtraTurn, GameState, InsertedPhaseResume,
     PendingBatchZoneChangeCause, PendingCleanupDiscards, PendingCounterAddition,
-    PendingEffectResolved, PendingEmptyPoolLifeLoss, StagedMemberOperation, StepEntryResume,
-    TurnBoundary, UntapStepProgress, WaitingFor,
+    PendingEffectResolved, PendingEmptyPoolLifeLoss, PersistedRestoreError, StagedMemberOperation,
+    StepEntryResume, TurnBoundary, UntapStepProgress, WaitingFor,
 };
 use crate::types::identifiers::{ExtraTurnId, ObjectId};
 use crate::types::phase::{Phase, PhaseGroup, TurnSegment};
@@ -906,7 +907,7 @@ pub(super) fn advance_after_empty_attackers(
     if !state.stack.is_empty() {
         priority::reset_priority(state);
         return WaitingFor::Priority {
-            player: state.active_player,
+            player: super::engine::living_priority_seat(state),
         };
     }
     mark_empty_attackers_end_combat(state, events);
@@ -1997,11 +1998,13 @@ pub fn projected_turn_order(state: &GameState, max_slots: usize) -> Vec<PlayerId
         return Vec::new();
     }
 
+    let current = super::topology::normalize_shared_turn_recipient(state, state.active_player);
+    if max_slots == 1 {
+        return vec![current];
+    }
+
     let mut scratch = state.clone();
-    let mut slots = vec![super::topology::normalize_shared_turn_recipient(
-        &scratch,
-        scratch.active_player,
-    )];
+    let mut slots = vec![current];
     let skip_budget: usize = scratch
         .turns_to_skip
         .iter()
@@ -2013,6 +2016,30 @@ pub fn projected_turn_order(state: &GameState, max_slots: usize) -> Vec<PlayerId
         .saturating_add(scratch.scheduled_turn_controls.len().saturating_mul(2))
         .saturating_add(16);
     let mut attempts = 0usize;
+
+    // CR 514.2 + CR 613.1b: the live turn ends before any later one begins, and
+    // "until end of turn" effects end with it, temporary control of a skip's
+    // source included. The preview runs no triggers or turn-based actions.
+    // CR 503.1 + CR 614.10a: an upkeep still ahead expires "until your next
+    // upkeep" effects, unless it is skipped.
+    if scratch.phase < Phase::Upkeep && !should_skip_step_now(&mut scratch, Phase::Upkeep) {
+        let active_player = scratch.active_player;
+        super::layers::prune_until_next_upkeep_effects(&mut scratch, active_player);
+    }
+    // CR 500.4 + CR 611.2a: an end step still ahead expires "until the next end
+    // step" effects. From the end step on, those still present last until a
+    // later one; one added to this turn (CR 500.9) is not seen here.
+    if scratch.phase < Phase::End {
+        let active_player = scratch.active_player;
+        super::layers::prune_until_next_end_step_effects(&mut scratch, active_player);
+    }
+    super::layers::prune_end_of_turn_effects(&mut scratch);
+    // CR 500.7 + CR 611.2a: what is bound to a current extra turn ends with it.
+    if let Some(ended) = scratch.current_extra_turn.take() {
+        retire_granted_turn_transients(&mut scratch, ended);
+        retire_granted_turn_restrictions(&mut scratch, ended);
+    }
+    super::layers::flush_layers(&mut scratch);
 
     while slots.len() < max_slots && attempts < attempt_cap {
         attempts += 1;
@@ -2095,6 +2122,20 @@ pub fn projected_turn_order(state: &GameState, max_slots: usize) -> Vec<PlayerId
         );
         scratch.active_combat_phase_control = None;
         turn_control::recompute_active_player_control(&mut scratch);
+
+        // CR 611.2a + CR 503.1 + CR 514.2: durations that end at this projected
+        // turn's start, upkeep or cleanup end before the next turn is selected.
+        let active_player = scratch.active_player;
+        super::layers::prune_until_next_turn_effects(&mut scratch, active_player);
+        // The upkeep skip is judged on the settled board, and uses up a
+        // one-shot skip on the scratch state as live play does (CR 614.10a).
+        super::layers::flush_layers(&mut scratch);
+        if !should_skip_step_now(&mut scratch, Phase::Upkeep) {
+            super::layers::prune_until_next_upkeep_effects(&mut scratch, active_player);
+        }
+        super::layers::prune_until_next_end_step_effects(&mut scratch, active_player);
+        super::layers::prune_end_of_turn_effects(&mut scratch);
+        super::layers::flush_layers(&mut scratch);
     }
 
     slots
@@ -2121,7 +2162,19 @@ pub fn start_next_turn(state: &mut GameState, events: &mut Vec<GameEvent>) {
     // the most spells any one of its active players cast before a skipped turn (CR 500.11 +
     // CR 614.10) restarts the boundary below with another `active_player`.
     day_night::record_previous_turn(state);
+    let windows: Vec<(PlayerId, bool)> = state
+        .loop_keys_held
+        .keys()
+        .map(|&seat| (seat, state.records_loops_for(seat)))
+        .collect();
     begin_next_turn(state, events);
+    // CR 102.1 + CR 805.4a + CR 732.2a: a hold scoped to some players' turns opens or closes its
+    // window here with no message from its seat, so the window's evidence ends at the boundary.
+    for (seat, open) in windows {
+        if state.records_loops_for(seat) != open {
+            super::play_trace::key_edge(state, seat);
+        }
+    }
 }
 
 /// The turn boundary after [`start_next_turn`]'s check and day/night record. A skipped turn
@@ -2446,7 +2499,13 @@ fn begin_next_turn(state: &mut GameState, events: &mut Vec<GameEvent>) {
     // "first time counters have been put on it this turn" intervening-ifs start
     // fresh each turn (mirrors the tap sibling).
     state.object_counter_placement_count_this_turn.clear();
-    state.damage_dealt_this_turn.clear();
+    // CR 120.1 + CR 500.1 + CR 500.7 + CR 514.2 + CR 603.4 + CR 614.10 + CR 800.4i:
+    // Latch the completed turn's damage ledger for TurnWindow::LastTurn queries
+    // while starting the new turn with an empty `damage_dealt_this_turn`.
+    // Both turn-skip early returns precede this line, so a skipped turn
+    // (CR 614.10) never overwrites the ledger, while an extra turn (CR 500.7)
+    // rotates it normally. Departed players' records remain intact (CR 800.4i).
+    *state.damage_dealt_last_turn = std::mem::take(&mut state.damage_dealt_this_turn);
     // CR 702.110b + CR 514: Clear the exploit ledger at cleanup.
     state.creatures_exploited_this_turn.clear();
     // CR 702.173a + CR 514: Clear the Freerunning eligibility ledger at
@@ -2550,7 +2609,7 @@ fn begin_next_turn(state: &mut GameState, events: &mut Vec<GameEvent>) {
     }
 
     let active = state.active_player;
-    clear_summoning_sickness_controlled_by(state, active);
+    clear_summoning_sickness_controlled_by(state);
 
     // CR 102.1 + CR 500.1: resolve each auto-pass boundary against the turn now
     // beginning. EndOfCurrentTurn clears at every turn start (its turn has
@@ -2625,14 +2684,19 @@ fn reset_loyalty_activation_counts(state: &mut GameState) {
 /// CR 302.6: At the start of a player's turn, any permanent they have
 /// controlled continuously since before this moment has now been under
 /// their control "since that player's most recent turn began" — clear
-/// summoning sickness.
+/// summoning sickness. CR 805.4 + CR 805.4a: when this sweep runs on a shared
+/// team turn, it covers every living member of the active team.
 /// Objects the sweep does not change are not written, so they stay shared
 /// with clones of the state.
-fn clear_summoning_sickness_controlled_by(state: &mut GameState, active: PlayerId) {
+fn clear_summoning_sickness_controlled_by(state: &mut GameState) {
+    // CR 805.4 + CR 805.4a: whose turn it is comes from the single authority
+    // (`players::turn_players`) — every living member of the active team on a
+    // shared turn, only the active player otherwise.
+    let clear_for: Vec<PlayerId> = super::players::turn_players(state);
     state.objects.update_where(
-        |_, obj| obj.controller == active && obj.summoning_sick,
+        |_, obj| clear_for.contains(&obj.controller) && obj.summoning_sick,
         |_, obj| {
-            if obj.controller == active && obj.summoning_sick {
+            if clear_for.contains(&obj.controller) && obj.summoning_sick {
                 obj.summoning_sick = false;
             }
         },
@@ -3429,7 +3493,7 @@ fn untap_through_replacement(state: &mut GameState, id: ObjectId, events: &mut V
                 let has_stun = state
                     .objects
                     .get(&object_id)
-                    .is_some_and(|o| o.counters.contains_key(&CounterType::Stun));
+                    .is_some_and(|o| o.counters(Reader::Rule).contains_key(&CounterType::Stun));
                 if has_stun {
                     // CR 122.1d + CR 101.2: Skip removal when blocked by
                     // CountersCantBeRemoved (Fear of Sleep Paralysis).
@@ -3793,7 +3857,7 @@ fn clear_cleanup_damage(state: &mut GameState, events: &mut Vec<GameEvent>) {
             state
                 .objects
                 .get(id)
-                .map(|obj| obj.damage_marked > 0)
+                .map(|obj| obj.damage_marked(Reader::Rule) > 0)
                 .unwrap_or(false)
         })
         .collect();
@@ -4599,20 +4663,14 @@ fn expire_end_of_turn_replacement_definitions(
     );
 }
 
-/// CR 702.171b: "Once a permanent has become saddled, it stays saddled until
-/// the end of the turn or it leaves the battlefield." Clear the designation
-/// at cleanup (CR 514).
-/// Objects that are not saddled are not written, so they stay shared with
-/// clones of the state.
+/// CR 702.171b + CR 514.2: both the designation and this turn's rider
+/// history expire at cleanup, even if only one was present.
 fn clear_saddled_designations(state: &mut GameState) {
     state.objects.update_where(
-        |_, obj| obj.is_saddled,
+        |_, obj| obj.is_saddled || !obj.saddled_by.is_empty(),
         |_, obj| {
-            if obj.is_saddled {
-                // CR 702.171b: the designation (and the saddling-creature record) ends at end of turn.
-                obj.is_saddled = false;
-                obj.saddled_by.clear();
-            }
+            obj.is_saddled = false;
+            obj.saddled_by.clear();
         },
     );
 }
@@ -4645,6 +4703,7 @@ fn hand_size_effect(mode: &StaticMode) -> Option<HandSizeEffect<'_>> {
         | StaticMode::DamagePreventionDisabled { combat_scope: _ }
         | StaticMode::DamageNotRemovedDuringCleanup
         | StaticMode::LethalDamageDeterminedByPower
+        | StaticMode::DamageAsThoughSourceHad { .. }
         | StaticMode::CantAttack
         | StaticMode::CantBlock
         | StaticMode::CantAttackOrBlock
@@ -4748,7 +4807,7 @@ fn hand_size_effect(mode: &StaticMode) -> Option<HandSizeEffect<'_>> {
         | StaticMode::CantHaveKeyword { .. }
         | StaticMode::CantWinTheGame
         | StaticMode::CantLoseTheGame
-        | StaticMode::LegendRuleDoesntApply
+        | StaticMode::RuleModExemption { .. }
         | StaticMode::SpeedCanIncreaseBeyondFour
         | StaticMode::DefilerCostReduction { .. }
         | StaticMode::SkipStep { .. }
@@ -4869,6 +4928,24 @@ pub(crate) fn validate_legacy_hand_size_order(
             },
         ),
         None => Ok(()),
+    }
+}
+
+/// CR 120.1 + CR 120.2b + CR 500.1 + CR 603.4 + CR 514.2 + CR 113.6m: refuse a
+/// save whose prior-turn damage ledger was never persisted when the restored
+/// game can read last-turn damage. Unavailable history is never invented as a
+/// quiet turn; a recorded quiet turn (`[]`) never reaches this refusal.
+pub(crate) fn validate_legacy_damage_history(
+    state: &GameState,
+    legacy_unrecorded_damage_history: bool,
+) -> Result<(), PersistedRestoreError> {
+    if !legacy_unrecorded_damage_history {
+        return Ok(());
+    }
+    if crate::game::restore_history_scan::state_has_last_turn_damage_history_reader(state) {
+        Err(PersistedRestoreError::LegacyLastTurnDamageHistoryNotRestorable)
+    } else {
+        Ok(())
     }
 }
 
@@ -5045,7 +5122,7 @@ pub(super) fn deliver_cleanup_discards_before_sba(
 /// CR 805 shared-team-turns can be used by other multiplayer variants.
 /// 2HG Commander is a Two-Headed Giant game (two teams of two per CR 810.1),
 /// so its starting team skips too.
-fn first_player_skips_first_draw(state: &GameState) -> bool {
+pub fn first_player_skips_first_draw(state: &GameState) -> bool {
     state.format_config.format.is_two_headed_giant_family() || state.players.len() == 2
 }
 
@@ -5249,6 +5326,7 @@ fn add_lore_counters_to_sagas(state: &mut GameState, events: &mut Vec<GameEvent>
                     counter_type: CounterType::Lore,
                     count: 1,
                     cause: CounterCause::Other,
+                    ability_tag: None,
                 })
                 .collect();
             super::effects::counters::stash_pending_counter_additions(
@@ -7211,8 +7289,8 @@ card into your hand at the beginning of your next end step.";
             obj.card_types = CardType::default();
             obj.card_types.core_types.push(CoreType::Artifact);
             obj.base_card_types = obj.card_types.clone();
-            obj.power = None;
-            obj.toughness = None;
+            obj.set_power(None);
+            obj.set_toughness(None);
         }
         // The source is a resolved spell in P0's graveyard.
         {
@@ -9224,7 +9302,7 @@ card into your hand at the beginning of your next end step.";
         );
         assert_eq!(
             state.objects[&creature]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -10624,7 +10702,7 @@ card into your hand at the beginning of your next end step.";
             .objects
             .get_mut(&quest)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("quest".to_string()), 2);
         let mut events = Vec::new();
         execute_untap(&mut state, &mut events);
@@ -10638,7 +10716,7 @@ card into your hand at the beginning of your next end step.";
             .objects
             .get_mut(&quest)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("quest".to_string()), 4);
         let mut events = Vec::new();
         execute_untap(&mut state, &mut events);
@@ -11182,13 +11260,13 @@ card into your hand at the beginning of your next end step.";
             "Creature".to_string(),
             Zone::Battlefield,
         );
-        state.objects.get_mut(&id).unwrap().damage_marked = 3;
+        state.objects.get_mut(&id).unwrap().set_damage_marked(3);
         let journaled = state.resolved_rules_journal.entries().len();
 
         let mut events = Vec::new();
         execute_cleanup(&mut state, &mut events);
 
-        assert_eq!(state.objects[&id].damage_marked, 0);
+        assert_eq!(state.objects[&id].damage_marked(Reader::Outside), 0);
         let heals: Vec<_> = state
             .resolved_rules_journal
             .entries()
@@ -11324,7 +11402,7 @@ card into your hand at the beginning of your next end step.";
             let obj = state.objects.get_mut(&protected).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.damage_marked = 4;
+            obj.set_damage_marked(4);
             for def in defs.iter().cloned() {
                 obj.static_definitions.push(def);
             }
@@ -11343,18 +11421,20 @@ card into your hand at the beginning of your next end step.";
             let obj = state.objects.get_mut(&normal).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.damage_marked = 3;
+            obj.set_damage_marked(3);
         }
 
         let mut events = Vec::new();
         execute_cleanup(&mut state, &mut events);
 
         assert_eq!(
-            state.objects[&protected].damage_marked, 4,
+            state.objects[&protected].damage_marked(Reader::Outside),
+            4,
             "damage must persist under DamageNotRemovedDuringCleanup"
         );
         assert_eq!(
-            state.objects[&normal].damage_marked, 0,
+            state.objects[&normal].damage_marked(Reader::Outside),
+            0,
             "a normal creature's damage is still removed at cleanup"
         );
     }
@@ -11395,7 +11475,7 @@ card into your hand at the beginning of your next end step.";
             let obj = state.objects.get_mut(&protected).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.damage_marked = 4;
+            obj.set_damage_marked(4);
             for def in defs.iter().cloned() {
                 obj.static_definitions.push(def);
             }
@@ -11414,7 +11494,7 @@ card into your hand at the beginning of your next end step.";
             let obj = state.objects.get_mut(&normal).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.damage_marked = 3;
+            obj.set_damage_marked(3);
         }
 
         // Cleanup defers: over hand size, the damage clearing is postponed to the
@@ -11427,11 +11507,13 @@ card into your hand at the beginning of your next end step.";
             waiting
         );
         assert_eq!(
-            state.objects[&protected].damage_marked, 4,
+            state.objects[&protected].damage_marked(Reader::Outside),
+            4,
             "damage clearing is deferred until the discard finishes"
         );
         assert_eq!(
-            state.objects[&normal].damage_marked, 3,
+            state.objects[&normal].damage_marked(Reader::Outside),
+            3,
             "damage clearing is deferred until the discard finishes"
         );
 
@@ -11446,11 +11528,13 @@ card into your hand at the beginning of your next end step.";
         );
 
         assert_eq!(
-            state.objects[&protected].damage_marked, 4,
+            state.objects[&protected].damage_marked(Reader::Outside),
+            4,
             "CR 514.2: protected damage must persist even through the discard path"
         );
         assert_eq!(
-            state.objects[&normal].damage_marked, 0,
+            state.objects[&normal].damage_marked(Reader::Outside),
+            0,
             "a normal creature's damage is removed when the discard finishes"
         );
     }
@@ -11503,7 +11587,7 @@ card into your hand at the beginning of your next end step.";
             let obj = state.objects.get_mut(&phased).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types = obj.card_types.clone();
-            obj.damage_marked = 3;
+            obj.set_damage_marked(3);
             obj.phase_status = PhaseStatus::PhasedOut {
                 cause: PhaseOutCause::Directly,
             };
@@ -11513,7 +11597,8 @@ card into your hand at the beginning of your next end step.";
         execute_cleanup(&mut state, &mut events);
 
         assert_eq!(
-            state.objects[&phased].damage_marked, 3,
+            state.objects[&phased].damage_marked(Reader::Outside),
+            3,
             "a phased-out opponent creature's damage must persist under the static"
         );
     }
@@ -11758,8 +11843,10 @@ card into your hand at the beginning of your next end step.";
                 .condition(
                     crate::types::ability::TriggerCondition::QuantityComparison {
                         lhs: crate::types::ability::QuantityExpr::Ref {
-                            qty: crate::types::ability::QuantityRef::LifeGainedThisTurn {
-                                player: crate::types::ability::PlayerScope::Controller,
+                            qty: crate::types::ability::QuantityRef::LifeGained {
+                                basis: crate::types::ability::LifeGainBasis::ThisTurn(
+                                    crate::types::ability::PlayerScope::Controller,
+                                ),
                             },
                         },
                         comparator: crate::types::ability::Comparator::GE,
@@ -11775,8 +11862,10 @@ card into your hand at the beginning of your next end step.";
         // Check that the condition evaluates correctly
         let condition = crate::types::ability::TriggerCondition::QuantityComparison {
             lhs: crate::types::ability::QuantityExpr::Ref {
-                qty: crate::types::ability::QuantityRef::LifeGainedThisTurn {
-                    player: crate::types::ability::PlayerScope::Controller,
+                qty: crate::types::ability::QuantityRef::LifeGained {
+                    basis: crate::types::ability::LifeGainBasis::ThisTurn(
+                        crate::types::ability::PlayerScope::Controller,
+                    ),
                 },
             },
             comparator: crate::types::ability::Comparator::GE,
@@ -13462,7 +13551,8 @@ card into your hand at the beginning of your next end step.";
         );
         let obj = state.objects.get_mut(&stunned).unwrap();
         obj.tapped = true;
-        obj.counters.insert(CounterType::Stun, 5);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Stun, 5);
         state.resolving_stack_entry = Some(StackEntry {
             id: ObjectId(500),
             source_id: ObjectId(500),
@@ -13486,7 +13576,7 @@ card into your hand at the beginning of your next end step.";
 
     fn stun_counters(state: &GameState, id: ObjectId) -> u32 {
         state.objects[&id]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Stun)
             .copied()
             .unwrap_or(0)
@@ -13710,7 +13800,11 @@ card into your hand at the beginning of your next end step.";
             "Damaged".to_string(),
             Zone::Battlefield,
         );
-        state.objects.get_mut(&damaged).unwrap().damage_marked = 2;
+        state
+            .objects
+            .get_mut(&damaged)
+            .unwrap()
+            .set_damage_marked(2);
 
         answer_untap_choice(&mut state, false);
 
@@ -13720,7 +13814,8 @@ card into your hand at the beginning of your next end step.";
             (3, PlayerId(1), Phase::Upkeep)
         );
         assert_eq!(
-            state.objects[&damaged].damage_marked, 0,
+            state.objects[&damaged].damage_marked(Reader::Outside),
+            0,
             "the cleanup step removed the damage"
         );
     }
@@ -14417,8 +14512,8 @@ card into your hand at the beginning of your next end step.";
         {
             let obj = state.objects.get_mut(&attacker_id).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(20);
-            obj.toughness = Some(20);
+            obj.set_power(Some(20));
+            obj.set_toughness(Some(20));
             obj.entered_battlefield_turn = Some(1);
         }
 
@@ -14473,12 +14568,13 @@ card into your hand at the beginning of your next end step.";
         {
             let obj = state.objects.get_mut(&attacker).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.power = Some(1);
-            obj.toughness = Some(3);
-            obj.base_power = Some(1);
-            obj.base_toughness = Some(3);
+            obj.set_power(Some(1));
+            obj.set_toughness(Some(3));
+            obj.set_copiable_base_power(Some(1));
+            obj.set_copiable_base_toughness(Some(3));
             obj.base_characteristics_initialized = true;
-            obj.counters.insert(CounterType::Plus1Plus1, 8);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Plus1Plus1, 8);
             obj.entered_battlefield_turn = Some(1);
         }
 
@@ -14493,19 +14589,20 @@ card into your hand at the beginning of your next end step.";
             let obj = state.objects.get_mut(&planeswalker).unwrap();
             obj.card_types.core_types.push(CoreType::Planeswalker);
             // CR 306.5b: loyalty field and counter map mirror each other.
-            obj.loyalty = Some(10);
-            obj.counters.insert(CounterType::Loyalty, 10);
+            obj.set_loyalty(Some(10));
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Loyalty, 10);
         }
 
         state.layers_dirty.mark_full();
         assert_eq!(
-            state.objects.get(&attacker).unwrap().power,
+            state.objects.get(&attacker).unwrap().power(Reader::Outside),
             Some(1),
             "precondition: attacker power is stale before the CombatDamage phase arm runs"
         );
 
         assert_eq!(
-            state.objects[&attacker].counters[&CounterType::Plus1Plus1],
+            state.objects[&attacker].counters(Reader::Outside)[&CounterType::Plus1Plus1],
             8
         );
         let pin = crate::game::combat::bind_attack_target(
@@ -14537,8 +14634,11 @@ card into your hand at the beginning of your next end step.";
         // CR 510.1a + CR 120.3c + CR 613.4c: combat damage uses evaluated power,
         // including +1/+1 counters from layer 7c. Without the CombatDamage pre-flush
         // in auto_advance, this remains at 9 because stale base power dealt only 1.
-        assert_eq!(state.objects[&planeswalker].loyalty, Some(1));
-        assert_eq!(state.objects[&attacker].power, Some(9));
+        assert_eq!(
+            state.objects[&planeswalker].loyalty(Reader::Outside),
+            Some(1)
+        );
+        assert_eq!(state.objects[&attacker].power(Reader::Outside), Some(9));
         assert_eq!(state.players[1].life, 20);
         assert!(events.iter().any(|event| matches!(event,
             GameEvent::DamageDealt { source_id, target: crate::types::ability::TargetRef::Object(id), amount: 9, .. }
@@ -14580,7 +14680,8 @@ card into your hand at the beginning of your next end step.";
         );
         let obj = state.objects.get_mut(&obj_id).unwrap();
         obj.tapped = true;
-        obj.counters.insert(CounterType::Stun, 2);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Stun, 2);
 
         let duration_id = install_stun_duration(&mut state, obj_id);
 
@@ -14606,7 +14707,10 @@ card into your hand at the beginning of your next end step.";
             "creature should remain tapped after stun counter removal"
         );
         assert_eq!(
-            obj.counters.get(&CounterType::Stun).copied().unwrap_or(0),
+            obj.counters(Reader::Outside)
+                .get(&CounterType::Stun)
+                .copied()
+                .unwrap_or(0),
             1,
             "one stun counter should be removed"
         );
@@ -14641,14 +14745,16 @@ card into your hand at the beginning of your next end step.";
         );
         let obj = state.objects.get_mut(&obj_id).unwrap();
         obj.tapped = true;
-        obj.counters.insert(CounterType::Stun, 1);
+        obj.counters_mut(Reader::Outside)
+            .insert(CounterType::Stun, 1);
 
         let mut events = Vec::new();
         execute_untap(&mut state, &mut events);
 
         let obj = &state.objects[&obj_id];
         assert!(
-            !obj.counters.contains_key(&CounterType::Stun),
+            !obj.counters(Reader::Outside)
+                .contains_key(&CounterType::Stun),
             "stun entry should be removed at zero"
         );
         assert!(
@@ -15543,6 +15649,55 @@ card into your hand at the beginning of your next end step.";
         );
     }
 
+    /// CR 500.4 + CR 611.2a: borrowed control of an opponent-scoped skip ends at
+    /// the end step still ahead, but not at one that has already begun. The
+    /// effect is installed directly. No printed card known to us lends control
+    /// for this duration; Niko, Light of Hope prints it for a copy effect:
+    /// "Shards you control become copies of it until the next end step."
+    #[test]
+    fn projected_turn_order_expires_until_next_end_step_control_before_the_end_step() {
+        use crate::types::ability::{
+            ContinuousModification, Duration, PlayerScope, ReplacementCondition, TargetFilter,
+        };
+
+        let mut state = GameState::new(crate::types::format::FormatConfig::free_for_all(), 4, 42);
+        state.active_player = PlayerId(0);
+        enqueue_extra_turn(&mut state, PlayerId(0), PlayerId(0), &mut Vec::new());
+        let skip = ObjectId(100);
+        install_begin_turn_skip_permanent(
+            &mut state,
+            skip,
+            PlayerId(0),
+            Some(ReplacementCondition::OnlyExtraTurn),
+        );
+        scope_skip_to_opponents(&mut state, skip);
+        state.add_transient_continuous_effect(
+            skip,
+            PlayerId(2),
+            Duration::UntilNextStepOf {
+                step: Phase::End,
+                player: PlayerScope::AnyTurn,
+            },
+            TargetFilter::SpecificObject { id: skip },
+            vec![ContinuousModification::ChangeController],
+            None,
+        );
+        crate::game::layers::flush_layers(&mut state);
+        assert_eq!(state.objects[&skip].controller, PlayerId(2), "reach guard");
+
+        state.phase = Phase::PreCombatMain;
+        assert_eq!(
+            projected_turn_order(&state, 2),
+            vec![PlayerId(0), PlayerId(0)]
+        );
+
+        state.phase = Phase::End;
+        assert_eq!(
+            projected_turn_order(&state, 2),
+            vec![PlayerId(0), PlayerId(1)]
+        );
+    }
+
     #[test]
     fn projected_turn_order_controlled_turn_completion_enqueues_extra_turn() {
         let mut state = GameState::new(crate::types::format::FormatConfig::free_for_all(), 4, 42);
@@ -16119,6 +16274,100 @@ card into your hand at the beginning of your next end step.";
         state.battlefield.push_back(obj_id);
     }
 
+    /// The printed "an opponent" scope (Stranglehold) on the permanent above.
+    fn scope_skip_to_opponents(state: &mut GameState, obj_id: ObjectId) {
+        use crate::types::ability::ReplacementPlayerScope;
+
+        let obj = state.objects.get_mut(&obj_id).unwrap();
+        let mut def = obj
+            .replacement_definitions
+            .iter_all()
+            .next()
+            .cloned()
+            .expect("the skip permanent carries its definition");
+        def.valid_player = Some(ReplacementPlayerScope::Opponent);
+        obj.replacement_definitions = vec![def].into();
+    }
+
+    #[test]
+    fn opponent_scoped_extra_turn_skip_spares_the_controllers_team() {
+        // CR 102.3 + CR 805.8: in Two-Headed Giant, Stranglehold controlled by
+        // P1 skips the other team's extra turns, not its own team's.
+        use crate::types::ability::ReplacementCondition;
+        use crate::types::format::FormatConfig;
+
+        for (taker, skipped) in [(PlayerId(0), false), (PlayerId(2), true)] {
+            let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 42);
+            state.turn_number = 1;
+            state.active_player = taker;
+            install_begin_turn_skip_permanent(
+                &mut state,
+                ObjectId(100),
+                PlayerId(1),
+                Some(ReplacementCondition::OnlyExtraTurn),
+            );
+            scope_skip_to_opponents(&mut state, ObjectId(100));
+            assert!(!super::super::players::is_opponent(
+                &state,
+                PlayerId(1),
+                PlayerId(0)
+            ));
+            assert!(super::super::players::is_opponent(
+                &state,
+                PlayerId(1),
+                PlayerId(2)
+            ));
+            let mut events = Vec::new();
+            enqueue_extra_turn(&mut state, taker, taker, &mut events);
+
+            start_next_turn(&mut state, &mut events);
+
+            assert_eq!(
+                events.iter().any(|e| matches!(
+                    e,
+                    GameEvent::ReplacementApplied { event_type, .. } if event_type == "BeginTurn"
+                )),
+                skipped,
+                "taker {taker:?}"
+            );
+            assert_eq!(state.current_extra_turn.is_none(), skipped);
+            assert!(
+                [PlayerId(0), PlayerId(1)].contains(&state.active_player),
+                "P0's team takes its own extra turn, or follows P2's skipped one"
+            );
+        }
+    }
+
+    #[test]
+    fn opponent_scoped_extra_turn_skip_follows_the_controller_not_the_owner() {
+        // CR 109.5: "an opponent" is relative to Stranglehold's controller (P1),
+        // not its owner (P0).
+        use crate::types::ability::ReplacementCondition;
+
+        for (taker, expected) in [
+            (PlayerId(0), [PlayerId(0), PlayerId(1), PlayerId(2)]),
+            (PlayerId(1), [PlayerId(1), PlayerId(1), PlayerId(2)]),
+        ] {
+            let mut state =
+                GameState::new(crate::types::format::FormatConfig::free_for_all(), 3, 42);
+            state.active_player = taker;
+            install_begin_turn_skip_permanent(
+                &mut state,
+                ObjectId(100),
+                PlayerId(0),
+                Some(ReplacementCondition::OnlyExtraTurn),
+            );
+            scope_skip_to_opponents(&mut state, ObjectId(100));
+            let obj = state.objects.get_mut(&ObjectId(100)).unwrap();
+            obj.controller = PlayerId(1);
+            obj.base_controller = Some(PlayerId(1));
+            assert_eq!((obj.owner, obj.controller), (PlayerId(0), PlayerId(1)));
+            enqueue_extra_turn(&mut state, taker, taker, &mut Vec::new());
+
+            assert_eq!(projected_turn_order(&state, 3), expected, "taker {taker:?}");
+        }
+    }
+
     #[test]
     fn stranglehold_skips_extra_turn_not_normal_turn() {
         // CR 500.7 + CR 614.10: Stranglehold-class permanent with
@@ -16484,7 +16733,8 @@ card into your hand at the beginning of your next end step.";
                 .core_types
                 .push(crate::types::card_type::CoreType::Creature);
             obj.tapped = true;
-            obj.counters.insert(CounterType::Stun, 1);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Stun, 1);
         }
 
         let duration_id = install_stun_duration(&mut state, stunned);
@@ -16511,7 +16761,9 @@ card into your hand at the beginning of your next end step.";
         );
         // The stun counter must NOT have been removed.
         assert_eq!(
-            state.objects[&stunned].counters.get(&CounterType::Stun),
+            state.objects[&stunned]
+                .counters(Reader::Outside)
+                .get(&CounterType::Stun),
             Some(&1),
             "stun counter must remain when removal is blocked"
         );
@@ -16545,7 +16797,8 @@ card into your hand at the beginning of your next end step.";
         {
             let obj = state.objects.get_mut(&stunned).unwrap();
             obj.tapped = true;
-            obj.counters.insert(CounterType::Stun, 1);
+            obj.counters_mut(Reader::Outside)
+                .insert(CounterType::Stun, 1);
         }
 
         let duration_id = install_stun_duration(&mut state, stunned);
@@ -16573,7 +16826,7 @@ card into your hand at the beginning of your next end step.";
         // The stun counter must have been removed.
         assert!(
             !state.objects[&stunned]
-                .counters
+                .counters(Reader::Outside)
                 .contains_key(&CounterType::Stun),
             "stun counter must be removed at untap step (CR 122.1d baseline)"
         );
@@ -16627,7 +16880,7 @@ card into your hand at the beginning of your next end step.";
             .objects
             .get_mut(&stunned)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Stun, 1);
 
         // Player 0 controls the prohibition (Fear of Sleep Paralysis).
@@ -16680,7 +16933,7 @@ card into your hand at the beginning of your next end step.";
         // The stun counter must remain — the Seedborn pass is blocked.
         assert_eq!(
             state.objects[&stunned]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Stun)
                 .copied(),
             Some(1),
@@ -16729,7 +16982,7 @@ card into your hand at the beginning of your next end step.";
             .objects
             .get_mut(&stunned)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Stun, 1);
 
         let duration_id = install_stun_duration(&mut state, stunned);
@@ -16752,7 +17005,7 @@ card into your hand at the beginning of your next end step.";
         // Without prohibition, the stun counter is removed per CR 122.1d.
         assert!(
             !state.objects[&stunned]
-                .counters
+                .counters(Reader::Outside)
                 .contains_key(&CounterType::Stun),
             "stun counter must be removed during Seedborn pass (CR 122.1d baseline)"
         );
@@ -17048,7 +17301,7 @@ mod object_sweep_sharing_tests {
         set_sick(&mut state, &ids, false);
         set_sick(&mut state, &[ids[1], ids[3]], true);
         assert_sweep_keeps_store_shared(state, |state| {
-            clear_summoning_sickness_controlled_by(state, P0)
+            clear_summoning_sickness_controlled_by(state)
         });
     }
 
@@ -17059,7 +17312,7 @@ mod object_sweep_sharing_tests {
         set_sick(&mut state, &ids, false);
         set_sick(&mut state, &[ids[2]], true);
         let (before, after) = run_sweep_targeting(state, ids[2], |state| {
-            clear_summoning_sickness_controlled_by(state, P0)
+            clear_summoning_sickness_controlled_by(state)
         });
         assert!(before.objects[&ids[2]].summoning_sick);
         assert!(!after.objects[&ids[2]].summoning_sick);
@@ -17073,20 +17326,58 @@ mod object_sweep_sharing_tests {
         assert_sweep_matches_reference(
             &state,
             &[ids[0], ids[2]],
-            |state| clear_summoning_sickness_controlled_by(state, P0),
+            clear_summoning_sickness_controlled_by,
             |state| reference_clear_summoning_sickness(state, P0),
+        );
+    }
+
+    /// CR 302.6 + CR 805.4a: on a shared team turn the clear covers the whole
+    /// active team. A representative-only sweep leaves the other teammate's
+    /// flag set (the 2HG ally-sickness report).
+    #[test]
+    fn summoning_sickness_clear_covers_the_active_team_on_shared_turns() {
+        use crate::game::zones::create_object;
+        use crate::types::format::FormatConfig;
+        use crate::types::identifiers::CardId;
+
+        const FOE: PlayerId = PlayerId(2);
+        let mut state = GameState::new(FormatConfig::two_headed_giant(), 4, 7);
+        state.active_player = P0;
+        let ally = create_object(
+            &mut state,
+            CardId(1),
+            P1,
+            "Ally Bear".to_string(),
+            Zone::Battlefield,
+        );
+        let foe = create_object(
+            &mut state,
+            CardId(2),
+            FOE,
+            "Foe Bear".to_string(),
+            Zone::Battlefield,
+        );
+        set_sick(&mut state, &[ally, foe], true);
+
+        clear_summoning_sickness_controlled_by(&mut state);
+
+        assert!(
+            !state.objects[&ally].summoning_sick,
+            "the teammate's creature clears on the team's turn"
+        );
+        assert!(
+            state.objects[&foe].summoning_sick,
+            "the opposing team's creature keeps its sickness"
         );
     }
 
     // ---- S10: clear_saddled_designations ----
 
-    /// BASE-shaped unguarded saddle clear.
+    /// CR 514.2: unguarded reference for clearing both turn-limited values.
     fn reference_clear_saddled_designations(state: &mut GameState) {
         for obj in state.objects.iter_mut().map(|(_, v)| v) {
-            if obj.is_saddled {
-                obj.is_saddled = false;
-                obj.saddled_by.clear();
-            }
+            obj.is_saddled = false;
+            obj.saddled_by.clear();
         }
     }
 
@@ -17094,7 +17385,10 @@ mod object_sweep_sharing_tests {
     fn saddle(state: &mut GameState, mount: ObjectId, rider: ObjectId) {
         let obj = object_mut(state, mount);
         obj.is_saddled = true;
-        obj.saddled_by.push(rider);
+        obj.saddled_by
+            .push(crate::types::identifiers::ObjectIncarnationRef::of(
+                rider, 0,
+            ));
     }
 
     /// Sharing witness: nothing is saddled.
@@ -17120,7 +17414,9 @@ mod object_sweep_sharing_tests {
     fn saddle_clear_matches_unguarded_sweep() {
         let (mut state, ids) = battlefield_fixture();
         saddle(&mut state, ids[0], ids[2]);
-        saddle(&mut state, ids[1], ids[3]);
+        object_mut(&mut state, ids[1]).saddled_by.push(
+            crate::types::identifiers::ObjectIncarnationRef::of(ids[3], 0),
+        );
         assert_sweep_matches_reference(
             &state,
             &[ids[0], ids[1]],
@@ -17244,18 +17540,21 @@ mod object_sweep_sharing_tests {
             (
                 "placed blocking, attacker removed",
                 |state, attacker, blocker| {
-                    // CR 506.3a: only a CREATURE enters as a blocking permanent, and the
-                    // sweep fixture's objects carry no printed types. Give the blocker one
-                    // (base and live, so layer reseeding keeps it) — this arm is about the
-                    // RECORDED block, and it must really record one.
+                    // CR 506.3a + CR 506.4: only creatures can be attacking or enter
+                    // blocking, and the sweep fixture's objects carry no printed types.
+                    // Give both the attacker and the blocker one (base and live, so
+                    // layer reseeding keeps them) — this arm is about the RECORDED
+                    // block, and it must really record one.
                     let fixture_types = crate::types::card_type::CardType {
                         supertypes: Vec::new(),
                         core_types: vec![crate::types::card_type::CoreType::Creature],
                         subtypes: Vec::new(),
                     };
-                    let object = state.objects.get_mut(&blocker).expect("fixture object");
-                    object.base_card_types = fixture_types.clone();
-                    object.card_types = fixture_types;
+                    for id in [attacker, blocker] {
+                        let object = state.objects.get_mut(&id).expect("fixture object");
+                        object.base_card_types = fixture_types.clone();
+                        object.card_types = fixture_types.clone();
+                    }
                     // `place_blocking` journals the entering block, so it takes the event
                     // buffer; a discarded buffer keeps this arm about combat bookkeeping.
                     assert!(combat::place_blocking(
@@ -17348,14 +17647,79 @@ mod object_sweep_sharing_tests {
         state.active_player = P0;
         state.turn_number = 1;
         saddle(&mut state, ids[0], ids[2]);
+        // CR 514.2 + CR 702.26d: rider history also expires without a designation.
+        object_mut(&mut state, ids[2]).saddled_by.push(
+            crate::types::identifiers::ObjectIncarnationRef::of(ids[0], 0),
+        );
         push_live(&mut state, ids[1], expiring(RestrictionExpiry::EndOfTurn));
         push_base(&mut state, ids[1], expiring(RestrictionExpiry::EndOfTurn));
         let mut events = Vec::new();
         let _ = execute_cleanup(&mut state, &mut events);
         assert!(!state.objects[&ids[0]].is_saddled);
+        assert!(state.objects[&ids[2]].saddled_by.is_empty());
         assert!(state.objects[&ids[1]].replacement_definitions.is_empty());
         assert!(state.objects[&ids[1]]
             .base_replacement_definitions
             .is_empty());
+    }
+
+    /// CR 120.1 + CR 500.1 + CR 614.10: Starting the next turn rotates
+    /// `damage_dealt_this_turn` into `damage_dealt_last_turn`, skips do not
+    /// overwrite the latched ledger, and a subsequent quiet turn clears it.
+    #[test]
+    fn start_next_turn_rotates_damage_dealt_to_last_turn_and_respects_skips() {
+        let (mut state, ids) = battlefield_fixture();
+        state.active_player = P0;
+        state.turn_number = 1;
+        state
+            .damage_dealt_this_turn
+            .push_back(crate::types::game_state::DamageRecord {
+                source_id: ids[0],
+                source_controller: P0,
+                target: crate::types::ability::TargetRef::Player(P1),
+                target_controller: P1,
+                target_incarnation: None,
+                source_incarnation: None,
+                amount: 2,
+                is_combat: false,
+                source_name: "Shock".to_string(),
+                source_core_types: vec![crate::types::card_type::CoreType::Instant],
+                source_subtypes: vec![],
+                source_supertypes: vec![],
+                source_keywords: vec![],
+                source_power: crate::game::object_reads::SnapshotPt::from(None),
+                source_toughness: crate::game::object_reads::SnapshotPt::from(None),
+                source_colors: vec![],
+                source_mana_value: 1,
+                source_controller_snapshot: P0,
+                source_owner: P0,
+                source_zone: crate::types::zones::Zone::Stack,
+                excess: 0,
+            });
+        // Skip P1's upcoming turn (CR 614.10) — the skipped turn must NOT
+        // overwrite `damage_dealt_last_turn` with an empty vector.
+        state.turns_to_skip[1] = 1;
+
+        let mut events = Vec::new();
+        start_next_turn(&mut state, &mut events);
+        assert_eq!(state.active_player, P0, "P1's turn was skipped");
+        assert!(
+            state.damage_dealt_this_turn.is_empty(),
+            "new turn starts with empty damage_dealt_this_turn"
+        );
+        assert_eq!(
+            state.damage_dealt_last_turn.len(),
+            1,
+            "skipped turn must not overwrite Turn 1's damage record"
+        );
+        assert_eq!(state.damage_dealt_last_turn[0].amount, 2);
+
+        // Next turn (quiet Turn 2 -> Turn 3) overwrites `damage_dealt_last_turn` with empty.
+        start_next_turn(&mut state, &mut events);
+        assert_eq!(state.active_player, P1);
+        assert!(
+            state.damage_dealt_last_turn.is_empty(),
+            "quiet turn overwrites damage_dealt_last_turn with empty ledger"
+        );
     }
 }

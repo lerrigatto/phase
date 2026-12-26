@@ -6,13 +6,13 @@ use crate::game::game_object::ObjectIncarnationRefExt;
 use crate::types::ability::{
     AbilityDefinition, AttachCardinality, AttachSelection, ChosenAttribute, CopyTargetPurpose,
     DamagePauseObservers, Effect, EffectKind, PostReplacementContinuation, PtValue, QuantityExpr,
-    ResolvedAbility, TargetFilter, TargetRef, TokenAttackDestination,
+    QuantityRef, ReplacementCondition, ResolvedAbility, TargetFilter, TargetRef,
+    TokenAttackDestination,
 };
 #[cfg(test)]
 use crate::types::ability::{EffectScope, TapStateChange};
 use crate::types::counter::CounterType;
 use crate::types::events::{GameEvent, ManaTapState, PlayerActionKind};
-use crate::types::game_state::TokenCopySettlement;
 use crate::types::game_state::{
     CounterCostRootSubtree, DeferredLifeCostResume, DrainStatus, GameState, ParkedEntry,
     ParkedEntryState, PendingCostMoveResume, PendingCounterPostAction,
@@ -20,9 +20,10 @@ use crate::types::game_state::{
     PostReplacementDrainStack, ReplacementChoiceKind, SeatCreatedTokens, StagedMemberOutcome,
     TokenEntryEventEmission, TokenSubstituteChoice, UnrepresentablePolicy, WaitingFor,
 };
+use crate::types::game_state::{DamagePostLossStage, TokenCopySettlement};
 use crate::types::identifiers::{ObjectId, ObjectIncarnationRef};
 use crate::types::keywords::Keyword;
-use crate::types::player::PlayerId;
+use crate::types::player::{PlayerCounterKind, PlayerId};
 use crate::types::proposed_event::{
     AppliedReplacementKey, CounterCause, CounterPlacement, DrawEventStage, ProposedEvent,
 };
@@ -35,7 +36,8 @@ use super::arithmetic::u32_to_i32_saturating;
 use super::casting_costs::AnsweredLifeGain;
 use super::effects;
 use super::effects::deal_damage::{
-    apply_damage_after_replacement, damage_context_for_pinned_incarnation, DamageResult,
+    apply_damage_after_replacement, damage_context_for_pinned_incarnation,
+    return_damage_result_events, DamageResult,
 };
 use super::effects::destroy::destroy_approved_outer;
 use super::effects::draw::{apply_draw_after_replacement, settle_draw_instruction};
@@ -181,6 +183,26 @@ pub(crate) fn object_has_devour_replacement(state: &GameState, id: ObjectId) -> 
     })
 }
 
+/// CR 614.13a + CR 702.82a/c: true iff `ability` is the Devour-shape as-enters
+/// sacrifice of `ability.source_id` itself. Unrelated sacrifices that resolve
+/// during a simultaneous entry (e.g. Land Equilibrium's "puts that land onto
+/// the battlefield then sacrifices a land", CR 701.21a) return false so they
+/// are never narrowed by a pre-entry Devour snapshot.
+pub(crate) fn is_devour_sacrifice_for_ability(
+    state: &GameState,
+    ability: &ResolvedAbility,
+) -> bool {
+    state.objects.get(&ability.source_id).is_some_and(|obj| {
+        obj.replacement_definitions.iter_all().any(|def| {
+            def.valid_card == Some(TargetFilter::SelfRef)
+                && def.execute.as_ref().is_some_and(|e| {
+                    is_as_enters_sacrifice_scope_replacement(Some(&def.event), &e.effect)
+                        && *e.effect == ability.effect
+                })
+        })
+    })
+}
+
 /// CR 614.12 + CR 614.1c: whether `id`'s own as-enters replacement reads the
 /// battlefield population as it was before the entry — a self-scoped
 /// "enters with N counters" whose count is a dynamic quantity ("for each
@@ -190,21 +212,219 @@ pub(crate) fn object_has_devour_replacement(state: &GameState, id: ObjectId) -> 
 pub(crate) fn object_has_pre_entry_population_replacement(state: &GameState, id: ObjectId) -> bool {
     state.objects.get(&id).is_some_and(|obj| {
         obj.replacement_definitions.iter_all().any(|def| {
-            def.valid_card == Some(TargetFilter::SelfRef) && {
-                let mut current = def.execute.as_deref();
-                let mut dynamic = false;
-                while let Some(exec) = current {
-                    dynamic |= matches!(
-                        &*exec.effect,
-                        Effect::PutCounter { count, .. }
-                            if !matches!(count, crate::types::ability::QuantityExpr::Fixed { .. })
-                    );
-                    current = exec.sub_ability.as_deref();
-                }
-                dynamic
-            }
+            def.valid_card == Some(TargetFilter::SelfRef) && replacement_puts_dynamic_counters(def)
         })
     })
+}
+
+/// CR 614.1c: whether `def` makes an object enter with a number of counters
+/// read from the game state rather than a printed constant.
+pub(crate) fn replacement_puts_dynamic_counters(
+    def: &crate::types::ability::ReplacementDefinition,
+) -> bool {
+    std::iter::successors(def.execute.as_deref(), |exec| exec.sub_ability.as_deref()).any(|exec| {
+        matches!(
+            &*exec.effect,
+            Effect::PutCounter { count, .. }
+                if !matches!(count, crate::types::ability::QuantityExpr::Fixed { .. })
+        )
+    })
+}
+
+/// CR 614.12 + CR 110.1: whether evaluating `qty` reads permanents on the
+/// battlefield (counts, counters, characteristics, devotion, party). Non-board
+/// refs (turns taken on Starting Town, mana spent on Steel Exemplar, life
+/// totals, turn histories) return false so they never build a pre-entry view.
+/// Exhaustive, no `_` arm.
+pub(crate) fn quantity_ref_reads_battlefield(qty: &QuantityRef) -> bool {
+    match qty {
+        QuantityRef::ObjectCount { .. }
+        | QuantityRef::ObjectCountDistinct { .. }
+        | QuantityRef::ObjectCountBySharedQuality { .. }
+        | QuantityRef::CountersOn { .. }
+        | QuantityRef::CountersOnObjects { .. }
+        | QuantityRef::Power { .. }
+        | QuantityRef::BasePower { .. }
+        | QuantityRef::Intensity { .. }
+        | QuantityRef::Toughness { .. }
+        | QuantityRef::ObjectManaValue { .. }
+        | QuantityRef::TargetObjectManaValue { .. }
+        | QuantityRef::ObjectColorCount { .. }
+        | QuantityRef::ObjectNameWordCount { .. }
+        | QuantityRef::NameStickerLetterCount { .. }
+        | QuantityRef::ObjectTypelineComponentCount { .. }
+        | QuantityRef::ManaSymbolsInManaCost { .. }
+        | QuantityRef::SelfManaValue
+        | QuantityRef::PropertyAggregate { .. }
+        | QuantityRef::ControlledByEachPlayer { .. }
+        | QuantityRef::TargetZoneCardCount { .. }
+        | QuantityRef::Devotion { .. }
+        | QuantityRef::DistinctCardTypes { .. }
+        | QuantityRef::SharedCardTypes { .. }
+        | QuantityRef::DistinctSubtypes { .. }
+        | QuantityRef::DeployedBossCount
+        | QuantityRef::ZoneCardCount { .. }
+        | QuantityRef::BasicLandTypeCount { .. }
+        | QuantityRef::PartySize { .. }
+        | QuantityRef::AttachmentsOnLeavingObject { .. }
+        | QuantityRef::CommanderManaValue { .. }
+        | QuantityRef::DistinctColorsAmong { .. }
+        | QuantityRef::DistinctCounterKindsAmong { .. } => true,
+        QuantityRef::InstructionResultAmount { .. }
+        | QuantityRef::HandSize { .. }
+        | QuantityRef::LifeTotal { .. }
+        | QuantityRef::GraveyardSize { .. }
+        | QuantityRef::LifeAboveStarting
+        | QuantityRef::StartingLifeTotal { .. }
+        | QuantityRef::StartingDeckSize { .. }
+        | QuantityRef::TriggeringDiscoverValue
+        | QuantityRef::TriggeringScryLookCount
+        | QuantityRef::TriggeringScryBottomCount
+        | QuantityRef::PlayerCount { .. }
+        | QuantityRef::PlayerCounter { .. }
+        | QuantityRef::TargetControllerCounter { .. }
+        | QuantityRef::Variable { .. }
+        | QuantityRef::CardsExiledBySource { .. }
+        | QuantityRef::ExiledCardPower { .. }
+        | QuantityRef::TrackedSetSize
+        | QuantityRef::FilteredTrackedSetSize { .. }
+        | QuantityRef::ExiledFromHandThisResolution
+        | QuantityRef::PreviousEffectAmount { .. }
+        | QuantityRef::PreviousEffectCount
+        | QuantityRef::LifeLost { .. }
+        | QuantityRef::UnspentMana { .. }
+        | QuantityRef::Speed { .. }
+        | QuantityRef::EventContextAmount
+        | QuantityRef::PreventionDamageAmount { .. }
+        | QuantityRef::EventContextPlayerCount { .. }
+        | QuantityRef::EventContextSourceCostX
+        | QuantityRef::EventContextSourceModesChosen
+        | QuantityRef::SpellsCast { .. }
+        | QuantityRef::SpellsCastBeforeTriggeringSpell { .. }
+        | QuantityRef::EnteredThisTurn { .. }
+        | QuantityRef::SacrificedThisTurn { .. }
+        | QuantityRef::CrimesCommittedThisTurn
+        | QuantityRef::RingTemptCount
+        | QuantityRef::EnergyPaidOrLostThisTurn
+        | QuantityRef::BendTypesThisTurn
+        | QuantityRef::LifeGained { .. }
+        | QuantityRef::CardsDrawnThisTurn { .. }
+        | QuantityRef::CardsDrawnLastTurn { .. }
+        | QuantityRef::OpponentSpellsCastSinceLastTurn { .. }
+        | QuantityRef::BattlefieldEntriesThisTurn { .. }
+        | QuantityRef::LandsPlayedThisTurn { .. }
+        | QuantityRef::TurnsTaken
+        | QuantityRef::ZoneChangeCountThisTurn { .. }
+        | QuantityRef::ZoneChangeAggregateThisTurn { .. }
+        | QuantityRef::DamageDealtThisTurn { .. }
+        | QuantityRef::NotedNumber
+        | QuantityRef::ChosenNumber
+        | QuantityRef::PlayerChosenNumber { .. }
+        | QuantityRef::AttackedThisTurn { .. }
+        | QuantityRef::DescendedThisTurn
+        | QuantityRef::LoyaltyAbilitiesActivatedThisTurn { .. }
+        | QuantityRef::SpellsCastThisGame { .. }
+        | QuantityRef::CardsCycled { .. }
+        | QuantityRef::CounterAddedThisTurn { .. }
+        | QuantityRef::CardsDiscardedThisTurn { .. }
+        | QuantityRef::TokensCreatedThisTurn { .. }
+        | QuantityRef::PlayerActionsThisTurn { .. }
+        | QuantityRef::DungeonsCompleted
+        | QuantityRef::CostXPaid
+        | QuantityRef::KickerCount
+        | QuantityRef::AdditionalCostPaymentCount
+        | QuantityRef::AdditionalCostPaymentCountFor { .. }
+        | QuantityRef::ConvokedCreatureCount
+        | QuantityRef::CrewHistoryCount { .. }
+        | QuantityRef::TimesCostPaidThisResolution
+        | QuantityRef::ManaSpentToCast { .. }
+        | QuantityRef::ColorsInCommandersColorIdentity
+        | QuantityRef::CommanderCastFromCommandZoneCount
+        | QuantityRef::VoteCount { .. }
+        | QuantityRef::DieResultCount { .. }
+        | QuantityRef::CoinFlipCount { .. } => false,
+    }
+}
+
+/// CR 614.12 + CR 110.1: recursive check over [`QuantityExpr`] delegating to
+/// [`quantity_ref_reads_battlefield`]. Exhaustive, no `_` arm.
+pub(crate) fn quantity_expr_reads_battlefield(expr: &QuantityExpr) -> bool {
+    match expr {
+        QuantityExpr::Ref { qty } => quantity_ref_reads_battlefield(qty),
+        QuantityExpr::Fixed { .. } => false,
+        QuantityExpr::DivideRounded { inner, .. }
+        | QuantityExpr::Offset { inner, .. }
+        | QuantityExpr::ClampMin { inner, .. }
+        | QuantityExpr::Multiply { inner, .. } => quantity_expr_reads_battlefield(inner),
+        QuantityExpr::UpTo { max } => quantity_expr_reads_battlefield(max),
+        QuantityExpr::Sum { exprs } | QuantityExpr::Max { exprs } => {
+            exprs.iter().any(quantity_expr_reads_battlefield)
+        }
+        QuantityExpr::Power { exponent, .. } => quantity_expr_reads_battlefield(exponent),
+        QuantityExpr::Difference { left, right } => {
+            quantity_expr_reads_battlefield(left) || quantity_expr_reads_battlefield(right)
+        }
+    }
+}
+
+/// CR 614.12 + CR 110.1: whether evaluating `condition` reads the battlefield —
+/// who controls which permanents, or a quantity / static condition that reads
+/// them. When it gates an entering permanent's replacement, a card entering in
+/// the same simultaneous event is not yet a permanent (CR 110.1), so such a
+/// condition must be read against the pre-entry battlefield ("enters tapped
+/// unless you control a Forest or an Island", "if you control five or more
+/// untapped lands, this creature enters with …"). Quantity comparisons inspect
+/// their operands so non-board conditions (Starting Town's turns taken, Steel
+/// Exemplar's mana spent) skip the pre-entry view. Exhaustive, no `_` arm.
+pub(crate) fn replacement_condition_reads_battlefield(condition: &ReplacementCondition) -> bool {
+    match condition {
+        ReplacementCondition::And { conditions } => conditions
+            .iter()
+            .any(replacement_condition_reads_battlefield),
+        ReplacementCondition::Not { condition } => {
+            replacement_condition_reads_battlefield(condition)
+        }
+        ReplacementCondition::UnlessControlsSubtype { .. }
+        | ReplacementCondition::UnlessControlsOtherLeq { .. }
+        | ReplacementCondition::UnlessControlsMatching { .. }
+        | ReplacementCondition::UnlessControlsCountMatching { .. }
+        | ReplacementCondition::IfControlsMatching { .. }
+        | ReplacementCondition::OnlyIfStatic { .. } => true,
+        ReplacementCondition::UnlessQuantity { lhs, rhs, .. }
+        | ReplacementCondition::OnlyIfQuantity { lhs, rhs, .. } => {
+            quantity_expr_reads_battlefield(lhs) || quantity_expr_reads_battlefield(rhs)
+        }
+        // These variants do not opt into the entry-population view. Some read
+        // a battlefield source or a continuous permission.
+        ReplacementCondition::UnlessPlayerLifeAtMost { .. }
+        | ReplacementCondition::UnlessMultipleOpponents
+        | ReplacementCondition::UnlessYourTurn
+        | ReplacementCondition::HasMaxSpeed
+        | ReplacementCondition::CastViaEscape
+        | ReplacementCondition::CastVariantPaid { .. }
+        | ReplacementCondition::TurnUpCostSourcePaid { .. }
+        | ReplacementCondition::CastFromZone { .. }
+        | ReplacementCondition::EnteredFromZone { .. }
+        | ReplacementCondition::YouAttackedThisTurn
+        | ReplacementCondition::OpponentDamagedThisTurn
+        | ReplacementCondition::CastViaKicker { .. }
+        | ReplacementCondition::SourceTappedState { .. }
+        | ReplacementCondition::DealtDamageThisTurnBySource { .. }
+        | ReplacementCondition::EventSourceControlledBy { .. }
+        | ReplacementCondition::EffectCausedDiscard
+        | ReplacementCondition::EffectCausedPlacement
+        | ReplacementCondition::PlacementByTaggedAbility { .. }
+        | ReplacementCondition::OnlyExtraTurn
+        | ReplacementCondition::TokenSubtypeMatches { .. }
+        | ReplacementCondition::TokenCoreTypeMatches { .. }
+        | ReplacementCondition::FirstTokenCreationEachTurn { .. }
+        | ReplacementCondition::ExceptFirstDrawInDrawStep
+        | ReplacementCondition::ClassLevelGE { .. }
+        | ReplacementCondition::DuringUntapStep { .. }
+        | ReplacementCondition::DuringDrawStep { .. }
+        | ReplacementCondition::ControllerControlsSource { .. }
+        | ReplacementCondition::Unrecognized { .. } => false,
+    }
 }
 
 /// CR 707.5 + CR 614.12: whether `id` has its own as-enters copy replacement
@@ -225,11 +445,12 @@ pub(crate) fn object_has_as_enters_copy_replacement(state: &GameState, id: Objec
 }
 
 /// CR 614.12a + CR 614.13a + CR 614.1c + CR 707.5: whether a co-entering member
-/// needs the pre-entry battlefield snapshot — a Devour sacrifice pool, a
-/// population-counting as-enters replacement, or an as-enters copy that may
-/// acquire either from the object it copies. Capturing for every copy-capable
-/// member (rather than every multi-member batch) keeps the snapshot, and the
-/// batch frame that carries it, off every entry that cannot need it.
+/// needs the pre-entry battlefield snapshot during post-approval delivery — a
+/// Devour sacrifice pool, a population-counting as-enters replacement, or an
+/// as-enters copy that may acquire either from the object it copies. Entry
+/// replacement conditions (check lands, fast lands, Dust Animus) are decided
+/// during staged approval before any member enters, so they do not require a
+/// delivery-time snapshot.
 pub(crate) fn object_needs_pre_entry_battlefield(state: &GameState, id: ObjectId) -> bool {
     object_has_devour_replacement(state, id)
         || object_has_pre_entry_population_replacement(state, id)
@@ -419,6 +640,7 @@ fn simultaneous_token_clause_is_ready(state: &GameState) -> bool {
     // + no-pending conjuncts above; kept as defense in depth).
     if super::replacement::pending_entry_named_choice_is_live(state)
         || super::replacement::pending_entry_payment_is_live(state)
+        || super::replacement::pending_entry_copy_choice_is_live(state)
     {
         return false;
     }
@@ -664,6 +886,9 @@ pub(super) fn handle_replacement_choice_resume(
         let index = match resume {
             ReplacementResume::Index(index) => {
                 validate_replacement_choice_index(state, index)?;
+                if let Some(waiting) = refresh_legacy_damage_replacement_order(state, events)? {
+                    return Ok(waiting);
+                }
                 Some(index)
             }
             ReplacementResume::TokenSubstitute(answer) => {
@@ -683,6 +908,20 @@ pub(super) fn handle_replacement_choice_resume(
     }
     match resume {
         ReplacementResume::Index(index) => {
+            // CR 616.1e: the batch owns this index across multiple events.
+            if matches!(
+                state.waiting_for,
+                WaitingFor::ReplacementChoice {
+                    kind: ReplacementChoiceKind::DamageBatch,
+                    ..
+                }
+            ) {
+                return effects::deal_damage::answer_damage_decision(
+                    state,
+                    effects::deal_damage::DamageAnswer::Order(index),
+                    events,
+                );
+            }
             validate_replacement_choice_index(state, index)?;
             if let Some(waiting) = refresh_legacy_damage_replacement_order(state, events)? {
                 return Ok(waiting);
@@ -732,6 +971,60 @@ pub(super) fn refresh_legacy_damage_replacement_order(
     let Some(pending) = state.pending_replacement.as_ref() else {
         return Ok(None);
     };
+    // CR 510.2 + CR 616.1: rejoin legacy combat orders to their siblings
+    // before remembering or applying an index from the old local prompt.
+    if !pending.is_optional
+        && super::combat_damage::parked_combat_damage_awaits_replacement_choice(state)
+    {
+        let surfaced = |state: &GameState| {
+            let pass = state
+                .pending_combat_lifelink
+                .as_ref()?
+                .replacement
+                .as_ref()?;
+            pass.resolved.iter().position(|leg| {
+                matches!(
+                    leg,
+                    crate::types::game_state::PendingCombatLegProgress::AwaitingChoice {
+                        parked: None,
+                        ..
+                    }
+                )
+            })
+        };
+        if state
+            .pending_combat_lifelink
+            .as_ref()
+            .and_then(|record| record.replacement.as_ref())
+            .is_some_and(|pass| pass.redirect.is_none())
+            && super::replacement::damage_may_require_allocation(state)
+        {
+            let original = pending.clone();
+            let slot = surfaced(state);
+            let prompt = state.waiting_for.clone();
+            if !super::replacement::lift_departed_combat_leg_choice(state) {
+                return Err(EngineError::StaleAction);
+            }
+            let waiting = super::combat_damage::resume_pending_combat_lifelink(
+                state,
+                events.len(),
+                None,
+                events,
+            )
+            .ok_or(EngineError::StaleAction)?;
+            state.set_waiting_for(waiting.clone());
+            let unchanged = slot == surfaced(state)
+                && prompt == waiting
+                && state.pending_replacement.as_ref().is_some_and(|current| {
+                    current.proposed == original.proposed
+                        && current.depth == original.depth
+                        && current.candidates == original.candidates
+                        && !current.is_optional
+                });
+            return Ok((!unchanged).then_some(waiting));
+        }
+        return Ok(None);
+    }
     let Some(owner) = pending.damage_delivery_owner else {
         return Ok(None);
     };
@@ -791,11 +1084,7 @@ fn resume_earlier_damage_choice(
     if !effects::deal_damage::defer_choice_behind_earlier_players(state, player) {
         return Ok(None);
     }
-    state.set_waiting_for(WaitingFor::Priority {
-        player: state.active_player,
-    });
-    super::engine::resume_pending_continuation_if_priority(state, events)?;
-    Ok(Some(state.waiting_for.clone()))
+    effects::deal_damage::resume_damage_decision(state, events).map(Some)
 }
 
 /// CR 616.1: settle the parked replacement through `operation`: the chooser's
@@ -863,6 +1152,9 @@ pub(crate) struct InterruptedReplacement {
     replacement_choice: Option<ReplacementChoiceKind>,
     /// The players this transaction removes.
     leaving: std::collections::HashSet<PlayerId>,
+    /// CR 121.6b: whether the choice sits inside a substitute in work that goes on
+    /// (`replacement::departed_choice_sits_in_surviving_work`).
+    inside_surviving_work: bool,
 }
 
 pub(crate) fn capture_replacement_before_departure(
@@ -902,6 +1194,9 @@ pub(crate) fn capture_replacement_before_departure(
             None
         },
         leaving: leaving.clone(),
+        inside_surviving_work: super::replacement::departed_choice_sits_in_surviving_work(
+            state, leaving,
+        ),
     })
 }
 
@@ -941,15 +1236,45 @@ pub(crate) fn settle_replacement_after_departure(
     interrupted: Option<InterruptedReplacement>,
     events: &mut Vec<GameEvent>,
 ) -> Result<super::engine_resolution_choices::DepartureSettlement, EngineError> {
-    let Some(interrupted) = interrupted else {
-        return Ok(super::engine_resolution_choices::DepartureSettlement::NotSettled);
-    };
+    // CR 510.2 + CR 603.2c + CR 800.4a: combat owns its trigger scan.
+    // Resume against the full action buffer so its occurrence claims use
+    // the actual departure offset and the ordinary scan cannot repeat it.
+    if effects::deal_damage::is_damage_decision(&state.waiting_for)
+        && effects::deal_damage::combat_owns_damage_decision(state)
+    {
+        effects::deal_damage::reconcile_damage_decision(state, events)?;
+        return Ok(replacement_departure_settlement(state));
+    }
+    // CR 800.4a + CR 616.1: a cross-leg prompt has no single pending
+    // replacement, but its resumed events owe the same observer settlement.
     // CR 603.2 + CR 603.3b + CR 603.7: the concession's canonical tail starts
     // after its already-owned departure buffer. Keep resumed instruction events
     // separate and collect them here, as in player-scope departure settlement:
     // a paused instruction may prepend its retained events to this buffer.
     let mut resumed = Vec::new();
-    let settlement = settle_replacement_after_departure_inner(state, interrupted, &mut resumed);
+    let settlement = if effects::deal_damage::is_damage_decision(&state.waiting_for)
+        && effects::deal_damage::spell_owns_damage_decision(state)
+    {
+        // CR 510.3a: a departure during combat's own result processing
+        // can still see the just-answered prompt, with neither owner parked.
+        effects::deal_damage::reconcile_damage_decision(state, &mut resumed)
+            .map(|()| replacement_departure_settlement(state))
+    } else if let Some(interrupted) = interrupted {
+        settle_replacement_after_departure_inner(state, interrupted, &mut resumed)
+    } else {
+        return Ok(DepartureSettlement::NotSettled);
+    };
+    collect_resumed_instruction_events(state, resumed, events);
+    settlement
+}
+
+/// CR 603.2 + CR 603.3b: queue what triggered on the instructions a departure let resume,
+/// then hand their events to the departure's buffer.
+fn collect_resumed_instruction_events(
+    state: &mut GameState,
+    resumed: Vec<GameEvent>,
+    events: &mut Vec<GameEvent>,
+) {
     if !resumed.is_empty() {
         // CR 603.2 + CR 603.7: both the direct phase drain and the shared
         // continuation epilogue can resume the turn interpreter, which already
@@ -977,7 +1302,48 @@ pub(crate) fn settle_replacement_after_departure(
         );
         events.extend(resumed);
     }
-    settlement
+}
+
+/// CR 800.4a + CR 121.6b + CR 608.2c: a leaver was asked inside a substitute in work that
+/// goes on without them (`replacement::departed_choice_sits_in_surviving_work`, read before
+/// the departure). Drop what is left of their part, then finish the draw it sat in and
+/// expose the instruction it belongs to. This runs after every departure sweep, so the
+/// leaver's replacement effects no longer apply to the cards still to be drawn. A parked
+/// unless payment is reconciled by the concession instead
+/// (`engine::reconcile_parked_unless_payment_after_departure`).
+pub(crate) fn finish_work_a_departed_choice_left(
+    state: &mut GameState,
+    leaving: &std::collections::HashSet<PlayerId>,
+    events: &mut Vec<GameEvent>,
+) -> Result<super::engine_resolution_choices::DepartureSettlement, EngineError> {
+    if !matches!(
+        state.waiting_for,
+        WaitingFor::Priority { .. } | WaitingFor::ReplacementChoice { .. }
+    ) || state.pending_replacement.is_some()
+        || super::engine_payment_choices::draw_payment_is_parked(state)
+    {
+        return Ok(DepartureSettlement::NotSettled);
+    }
+    super::replacement::abandon_departed_substitute_continuation(state, leaving);
+    let mut resumed = Vec::new();
+    let waiting = finish_replacement_execute_epilogue(
+        state,
+        ReplacementExecuteEpilogue {
+            zone_change_object_id: None,
+            enters_battlefield: false,
+            parked_single_discard: None,
+            parked_affected_object_id: None,
+            pending_phase_drain_life_loser: None,
+            action_event_start: 0,
+            boundary: ReplacementEpilogueBoundary::Departure,
+        },
+        &mut resumed,
+    );
+    if let Ok(waiting) = &waiting {
+        state.set_waiting_for(waiting.clone());
+    }
+    collect_resumed_instruction_events(state, resumed, events);
+    waiting.map(|_| DepartureSettlement::Settled)
 }
 
 fn settle_replacement_after_departure_inner(
@@ -1066,10 +1432,9 @@ fn settle_replacement_after_departure_inner(
         state.pending_replacement = None;
         state.pending_single_discard = None;
         state.replacement_may_cost_paused = false;
-        // CR 121.6b: under a surviving parked draw payment the abandoned choice
-        // sat inside a substitute for one of the payer's draws, so only the
-        // leaver's part of the draw authority goes with it.
-        if super::engine_payment_choices::draw_payment_is_parked(state) {
+        // CR 121.6b: inside a surviving player's work, only the leaver's part of the
+        // substitute goes with the abandoned choice.
+        if interrupted.inside_surviving_work {
             super::replacement::abandon_departed_substitute_continuation(
                 state,
                 &interrupted.leaving,
@@ -1629,9 +1994,11 @@ fn finish_replacement_execute_epilogue(
             .pending_damage_post_counter
             .as_ref()
             .and_then(|stash| stash.damage_delivery_owner);
+        let start = events.len();
         let outcome = effects::resume_damage_delivery(state, owner, |state| {
             effects::deal_damage::drain_pending_damage_post_counter(state, events)
         });
+        return_damage_result_events(state, owner, events, start);
         if matches!(
             outcome,
             crate::game::effects::deal_damage::DamagePostCounterDrainOutcome::PausedForReplacement
@@ -2334,11 +2701,8 @@ fn handle_replacement_choice_inner(
     let parked_damage_owner = parked_damage.and_then(|(_, _, owner)| owner);
     // CR 400.6: capture child admissions only for the exact owner selected
     // above, before continuation consumes its parked boundary.
-    let outer_destructions = staged_consult_owner.map(|_| {
-        state
-            .replacement_destructions
-            .replace(crate::types::game_state::ReplacementDestructionConsult::default())
-    });
+    let outer_destructions =
+        staged_consult_owner.map(|_| state.replacement_destructions.replace(Box::default()));
     // CR 616.1 + CR 615.5: an answer a parked damage batch awaits is one of its original
     // choices, so the chosen replacement's action or rider waits with the batch's held work.
     let (result, viewed_choice) = if impossible_parked_draw {
@@ -2361,15 +2725,19 @@ fn handle_replacement_choice_inner(
             }
             // A parked damage batch's answer is never a roll, so only the live
             // board's re-scan can hold riders.
-            None => (
-                effects::resume_damage_delivery(state, parked_damage_owner, |state| {
-                    let _ = effects::deal_damage::adopt_legacy_damage_batch(state);
-                    effects::deal_damage::hold_riders_for_awaited_portion(state, |state| {
-                        operation(state, events)
-                    })
-                }),
-                None,
-            ),
+            None => {
+                let result =
+                    effects::resume_damage_delivery(state, parked_damage_owner, |state| {
+                        let _ = effects::deal_damage::adopt_legacy_damage_batch(state);
+                        effects::deal_damage::hold_riders_for_awaited_portion(
+                            state, events, operation,
+                        )
+                    })?;
+                let Some(result) = result else {
+                    return effects::deal_damage::resume_damage_decision(state, events);
+                };
+                (result, None)
+            }
         }
     };
     if let Some(outer) = outer_destructions {
@@ -2675,19 +3043,21 @@ fn handle_replacement_choice_inner(
                             // Emit this exactly once, after the move completes,
                             // so sacrifice triggers see its real event rather
                             // than a generic ZoneChanged surrogate.
-                            events.push(GameEvent::PermanentSacrificed {
+                            events.push(GameEvent::permanent_sacrificed(
+                                state,
                                 object_id,
-                                player_id: provenance.player_id,
-                            });
+                                provenance.player_id,
+                            ));
                         }
                     }
                     if let Some(provenance) = parked_destroy_provenance {
                         if provenance.object_id == object_id {
                             // CR 701.8a: terminal delivery owns the one report.
-                            events.push(GameEvent::CreatureDestroyed {
+                            events.push(GameEvent::creature_destroyed(
+                                state,
                                 object_id,
-                                source_id: provenance.source_id,
-                            });
+                                provenance.source_id,
+                            ));
                         }
                     }
                     // CR 701.9a + CR 616.1: a discard move that paused for
@@ -2697,7 +3067,16 @@ fn handle_replacement_choice_inner(
                     if let Some(frame_id) = discard_frame {
                         effects::discard::hand_off_recruit_discard_result(state, frame_id);
                     }
-                    enters_battlefield = to == Zone::Battlefield;
+                    // CR 303.4g + CR 614.17d: an approved battlefield entry can
+                    // still settle off the battlefield (an unhosted Aura staying in
+                    // its zone or going from stack to graveyard/exile, or a
+                    // "can't enter" static). Only an entrant that actually landed
+                    // on the battlefield receives battlefield-entry epilogue work.
+                    enters_battlefield = to == Zone::Battlefield
+                        && state
+                            .objects
+                            .get(&object_id)
+                            .is_some_and(|obj| obj.zone == Zone::Battlefield);
                     zone_change_object_id = Some(object_id);
                     // CR 305.1 + CR 603.2: a played land whose pre-entry
                     // shock/payment choice (`ReplacementResult::NeedsChoice`)
@@ -2841,42 +3220,83 @@ fn handle_replacement_choice_inner(
                 // `IgnoreImpossible` records into the open window.
                 ProposedEvent::AddCounter {
                     placement, count, ..
-                } => match placement {
-                    CounterPlacement::Object {
-                        actor,
-                        object_id,
-                        counter_type,
-                        ..
-                    } => effects::counters::apply_counter_addition(
-                        state,
-                        actor,
-                        object_id,
-                        counter_type,
-                        count,
-                        events,
-                    ),
-                    CounterPlacement::Player {
-                        player_id,
-                        counter_kind,
-                        ..
-                    } => effects::player_counter::apply_player_counter_addition(
-                        state,
-                        player_id,
-                        counter_kind,
-                        count,
-                        parked_life_policy,
-                        events,
-                    )?,
-                    CounterPlacement::Energy { player_id, .. } => {
-                        effects::energy::apply_energy_addition(
-                            state,
+                } => {
+                    match placement {
+                        CounterPlacement::Object {
+                            actor,
+                            object_id,
+                            counter_type,
+                            ..
+                        } => {
+                            // CR 120.3d: only this leg's wither or infect placement.
+                            let owner = state
+                                .pending_damage_post_counter
+                                .as_ref()
+                                .filter(|post| {
+                                    counter_type == CounterType::Minus1Minus1
+                                        && post.target == TargetRef::Object(object_id)
+                                        && post.ctx.controller == actor
+                                })
+                                .and_then(|post| post.damage_delivery_owner);
+                            let start = events.len();
+                            let receipt = effects::counters::commit_counter_placement(
+                                state,
+                                actor,
+                                object_id,
+                                counter_type,
+                                count,
+                                events,
+                            );
+                            let referent_set = state
+                                .active_counter_additions()
+                                .and_then(|queue| queue.completion.as_ref())
+                                .and_then(|completion| completion.proliferate_referent_set());
+                            effects::counters::publish_proliferate_receipt(
+                                state,
+                                referent_set,
+                                receipt,
+                            );
+                            return_damage_result_events(state, owner, events, start);
+                        }
+                        CounterPlacement::Player {
+                            actor,
                             player_id,
-                            count,
-                            parked_life_policy,
-                            events,
-                        )?
+                            counter_kind,
+                            ..
+                        } => {
+                            // CR 120.3b: an infect result can precede the parked gain.
+                            let owner = state
+                                .pending_damage_post_loss
+                                .as_ref()
+                                .filter(|post| {
+                                    counter_kind == PlayerCounterKind::Poison
+                                        && post.target == player_id
+                                        && post.controller == actor
+                                        && post.stage == DamagePostLossStage::LifelinkGain
+                                })
+                                .and_then(|post| post.damage_delivery_owner);
+                            let start = events.len();
+                            effects::player_counter::apply_player_counter_addition(
+                                state,
+                                player_id,
+                                counter_kind,
+                                count,
+                                parked_life_policy,
+                                events,
+                            )?;
+                            return_damage_result_events(state, owner, events, start);
+                        }
+                        CounterPlacement::Energy { player_id, .. } => {
+                            effects::energy::apply_energy_addition(
+                                state,
+                                player_id,
+                                count,
+                                parked_life_policy,
+                                events,
+                            )?
+                        }
                     }
-                },
+                }
                 // CR 122.1: Counter removal accepted after replacement choice.
                 // CR 118.11: the cost owner settles this removal by measurement.
                 ProposedEvent::RemoveCounter {
@@ -3021,7 +3441,7 @@ fn handle_replacement_choice_inner(
                         }
                     }
                 }
-                // CR 701.37a: Explore accepted after replacement choice — the
+                // CR 701.44a: Explore accepted after replacement choice — the
                 // explore resolver handles the actual explore logic; this is a no-op here.
                 ProposedEvent::Explore { .. } => {}
                 // CR 701.50a + CR 616.1: Connive surviving as an `Execute`
@@ -3043,12 +3463,23 @@ fn handle_replacement_choice_inner(
                     );
                 }
                 // CR 701.34a: Proliferate accepted after replacement choice.
-                proliferate @ ProposedEvent::Proliferate { .. } => {
-                    crate::game::effects::proliferate::apply_proliferate_after_replacement(
+                ProposedEvent::Proliferate {
+                    player_id,
+                    source_id,
+                    referent_set,
+                    count,
+                    ..
+                } => {
+                    if !effects::proliferate::drive_proliferate_actions(
                         state,
-                        proliferate,
+                        player_id,
+                        source_id,
+                        referent_set,
+                        count,
                         events,
-                    );
+                    ) {
+                        return Ok(state.waiting_for.clone());
+                    }
                 }
                 // CR 701.17a: Mill accepted after replacement choice — delegate
                 // to the shared helper so count clamping and library movement
@@ -3132,7 +3563,24 @@ fn handle_replacement_choice_inner(
                     }
                 }
                 // CR 119.3: Life loss accepted after replacement choice.
-                loss @ ProposedEvent::LifeLoss { player_id, .. } => {
+                loss @ ProposedEvent::LifeLoss {
+                    player_id,
+                    damage_source,
+                    ..
+                } => {
+                    // CR 120.3a: keep the hit's loss with its damage. A Horde
+                    // redirect's mill has its own delivery and observer scope.
+                    let owner = state
+                        .pending_damage_post_loss
+                        .as_ref()
+                        .filter(|post| {
+                            post.stage == DamagePostLossStage::EmitAndRecord
+                                && post.target == player_id
+                                && damage_source.0 == Some(post.source_id)
+                                && !super::horde::player_has_no_life_total(state, player_id)
+                        })
+                        .and_then(|post| post.damage_delivery_owner);
+                    let start = events.len();
                     // An empty-pool loss that deferred here never returns to
                     // the phase-transition drain, so this is the only place
                     // its cause can still be named (a mana burn would
@@ -3161,6 +3609,7 @@ fn handle_replacement_choice_inner(
                             return Err(unrepresentable.into());
                         }
                     };
+                    return_damage_result_events(state, owner, events, start);
                     crate::game::turns::note_empty_pool_life_loss_resolved(
                         state, player_id, actual, events,
                     );
@@ -3691,10 +4140,11 @@ fn handle_replacement_choice_inner(
                 if parked_zone_change_object_id == Some(provenance.object_id) {
                     // Compatibility: an inner prevention after outer approval
                     // has the same report as synchronous inner prevention.
-                    events.push(GameEvent::CreatureDestroyed {
-                        object_id: provenance.object_id,
-                        source_id: provenance.source_id,
-                    });
+                    events.push(GameEvent::creature_destroyed(
+                        state,
+                        provenance.object_id,
+                        provenance.source_id,
+                    ));
                 }
             }
             // CR 120.3f + CR 120.4b + CR 120.4c + CR 614.6: a prevented poison
@@ -4253,9 +4703,11 @@ fn drain_settled_non_combat_damage_stash(
         .pending_damage_post_loss
         .as_ref()
         .and_then(|stash| stash.damage_delivery_owner);
+    let start = events.len();
     let outcome = effects::resume_damage_delivery(state, owner, |state| {
         effects::deal_damage::drain_pending_damage_post_loss(state, events)
     });
+    return_damage_result_events(state, owner, events, start);
     match outcome {
         effects::deal_damage::DamagePostLossDrainOutcome::PausedForReplacement => {
             super::triggers::defer_observer_triggers_for_paused_choice(
@@ -4421,6 +4873,105 @@ pub(super) fn handle_entry_named_choice(
         ));
     // Mark before re-entering the ordinary handler so the choice is not raised
     // again while that handler applies this same replacement.
+    pending.proposed.mark_applied(rid);
+    handle_replacement_choice(state, 0, events)
+}
+
+/// CR 614.12a + CR 707.5 + CR 303.4g: answer path for a pre-entry
+/// enter-as-a-copy choice on a card's battlefield `ZoneChange`. Computes the
+/// donor's copiable values on the pre-event board and rides them on the
+/// proposed event's `enter_as_copy` payload so CR 616.1f rediscovery and the
+/// pre-delivery Aura host consult (`zone_pipeline::consult_aura_host_post_replace`)
+/// judge the realized copy before any battlefield entry occurs.
+fn handle_entry_copy_choice(
+    state: &mut GameState,
+    source_id: ObjectId,
+    player: PlayerId,
+    target_id: ObjectId,
+    events: &mut Vec<GameEvent>,
+) -> Result<WaitingFor, EngineError> {
+    let (rid, co_entrants) = {
+        let pending = state
+            .pending_replacement
+            .as_ref()
+            .expect("a live pre-entry copy choice owns the pending replacement");
+        let rid = pending.candidates[0];
+        let co_entrants = match &pending.proposed {
+            ProposedEvent::ZoneChange { co_entrants, .. } => co_entrants.clone(),
+            _ => None,
+        };
+        (rid, co_entrants)
+    };
+    let (duration, additional_modifications) =
+        match super::replacement::entry_copy_replacement_effect(state, rid)
+            .map(|def| def.effect.as_ref())
+        {
+            Some(Effect::BecomeCopy {
+                duration,
+                additional_modifications,
+                ..
+            }) => (duration.clone(), additional_modifications.clone()),
+            _ => (None, Vec::new()),
+        };
+    // CR 609.3: if the chosen donor vanished before the answer arrived, there
+    // are no copiable values to install — the card enters uncopied with none
+    // of the copy's exception counters or "if you do" riders.
+    let resolved_copy = match super::replacement::pre_event_copy_source_for_entry(
+        state,
+        source_id,
+        target_id,
+        co_entrants.as_deref(),
+    ) {
+        Some(source) => Some((source.values, source.display, Some(source.incarnation))),
+        None => state.objects.get(&target_id).and_then(|target| {
+            let values = super::layers::compute_current_copiable_values(state, target_id)?;
+            Some((
+                values,
+                target.display_identity(),
+                Some(ObjectIncarnationRef::from_object(target)),
+            ))
+        }),
+    };
+    let pending = state
+        .pending_replacement
+        .as_mut()
+        .expect("a live pre-entry copy choice owns the pending replacement");
+    pending.pin_delivery_boundary();
+    if let Some((values, display, donor)) = resolved_copy {
+        let copy = crate::types::proposed_event::CopyTokenSpec {
+            blocking_attacker: None,
+            blocking_choice: Default::default(),
+            values: Box::new(values),
+            display,
+            extra_keywords: Vec::new(),
+            additional_modifications,
+            tapped: false,
+            enters_attacking: false,
+            attack_request: Default::default(),
+            sacrifice_at: duration,
+            source_id,
+            controller: player,
+            donor,
+            double_faced: None,
+        };
+        if let ProposedEvent::ZoneChange {
+            enter_as_copy,
+            enter_with_counters,
+            with_entry_effect,
+            ..
+        } = &mut pending.proposed
+        {
+            super::replacement::retarget_intrinsic_entry_counters_to_copy(
+                enter_with_counters,
+                &copy,
+                crate::types::proposed_event::EntrantAbilities::of(with_entry_effect.as_deref()),
+            );
+            *enter_as_copy = Some(Box::new(copy));
+        }
+    }
+    // Mark before re-entering the ordinary handler so the copy choice is not
+    // raised again while that handler applies this replacement's modifiers
+    // (e.g. Vesuva / Echoing Deeps enter-tapped).
     pending.proposed.mark_applied(rid);
     handle_replacement_choice(state, 0, events)
 }
@@ -5416,6 +5967,7 @@ fn complete_token_entry_after_copy(
         },
         None => CopyEntryCounters::Merged {
             exceptions: held_exceptions,
+            delivered_counters: None,
         },
     };
     if let Some(waiting_for) = finish_copy_target_choice_entry(
@@ -5513,7 +6065,11 @@ fn apply_copy_target_choice(
         // route a future variant into that tail, where `copy_effect_for_source`
         // returns `None` and the `unwrap_or_else` fabricates a `BecomeCopy` that
         // transforms the source.
-        CopyTargetPurpose::BecomeCopy => {}
+        CopyTargetPurpose::BecomeCopy => {
+            if super::replacement::pending_entry_copy_choice_is_live(state) {
+                return handle_entry_copy_choice(state, source_id, player, target_id, events);
+            }
+        }
     }
 
     if state.liminal_entries.contains_key(&source_id) {
@@ -5547,6 +6103,7 @@ fn apply_copy_target_choice(
                 })?;
             let copy = crate::types::proposed_event::CopyTokenSpec {
                 blocking_attacker: None,
+                blocking_choice: Default::default(),
                 values: Box::new(values),
                 display: target.display_identity(),
                 extra_keywords: Vec::new(),
@@ -5829,7 +6386,49 @@ fn apply_copy_target_choice(
         .objects
         .get(&source_id)
         .map(crate::types::identifiers::ObjectIncarnationRef::from_object);
-    let _ = effects::resolve_ability_chain(state, &ability, events, 0);
+    // CR 614.12a + CR 707.2: the donor is judged on the board before the
+    // simultaneous entry event. When an earlier-delivered co-entrant moved
+    // the donor (a graveyard land returned by the same Splendid Reclamation)
+    // or a co-entrant's continuous effect changed it live, the live read
+    // would copy the wrong values — install the pre-event snapshot instead,
+    // through the same apply+rider authority the liminal captured path uses.
+    match super::replacement::pre_event_copy_source(state, source_id, target_id) {
+        Some(source) => {
+            let (duration, additional_modifications) = match &ability.effect {
+                Effect::BecomeCopy {
+                    duration,
+                    additional_modifications,
+                    ..
+                } => (
+                    duration
+                        .clone()
+                        .or(ability.duration.clone())
+                        .unwrap_or(crate::types::ability::Duration::Permanent),
+                    additional_modifications.clone(),
+                ),
+                _ => (crate::types::ability::Duration::Permanent, Vec::new()),
+            };
+            let _ = effects::become_copy::apply_precomputed_copy_values(
+                state,
+                source_id,
+                effects::become_copy::PrecomputedCopyValues {
+                    source_id: ability.source_id,
+                    controller: ability.controller,
+                    duration_subject: source.incarnation,
+                    duration,
+                    values: source.values,
+                    display: source.display,
+                    additional_modifications,
+                    effect_kind: crate::types::ability::EffectKind::from(&ability.effect),
+                },
+                events,
+            );
+            let _ = effects::resolve_rider_with_parent_context(state, &ability, events);
+        }
+        None => {
+            let _ = effects::resolve_ability_chain(state, &ability, events, 0);
+        }
+    }
     // CR 707.9f: the held exceptions' type gates read the realized copy. When
     // the copy effect did not apply (its source is gone), the entrant is still
     // the uncopied object, so no held exception may be evaluated against it.
@@ -5867,6 +6466,7 @@ fn apply_copy_target_choice(
         EntryEventReplay::Required,
         CopyEntryCounters::Merged {
             exceptions: held_exceptions,
+            delivered_counters: None,
         },
     )? {
         return Ok(waiting_for);
@@ -5890,6 +6490,9 @@ enum CopyEntryCounters<'a> {
     /// pause mints `FinishCopyTargetChoiceEntry` to complete the entry.
     Merged {
         exceptions: &'a [crate::types::ability::ContinuousModification],
+        /// Counters card delivery collected before the copied choice paused
+        /// it (`CopyEntryPendingCounters::delivered_counters`).
+        delivered_counters: Option<Vec<(crate::types::counter::CounterType, u32)>>,
     },
     /// Liminal token: its replacements already ran on the entry proposal.
     Settled {
@@ -5965,12 +6568,17 @@ fn finish_copy_target_choice_entry(
             .get(&source_id)
             .map(crate::types::identifiers::ObjectIncarnationRef::from_object)
             .ok_or_else(|| EngineError::InvalidAction("Missing entering copy".to_string()))?;
+        let (exceptions, delivered_counters) = match entry_counters {
+            CopyEntryCounters::ReplacementsOnly => (None, None),
+            CopyEntryCounters::Merged {
+                exceptions,
+                ref delivered_counters,
+            } => (Some(exceptions.to_vec()), delivered_counters.clone()),
+            CopyEntryCounters::Settled { .. } => unreachable!("already settled above"),
+        };
         let pending_counters = crate::types::game_state::CopyEntryPendingCounters {
-            exceptions: match entry_counters {
-                CopyEntryCounters::ReplacementsOnly => None,
-                CopyEntryCounters::Merged { exceptions } => Some(exceptions.to_vec()),
-                CopyEntryCounters::Settled { .. } => unreachable!("already settled above"),
-            },
+            exceptions,
+            delivered_counters,
             replay_entry_events,
         };
         let mut choice_post_actions = vec![PendingCounterPostAction::FinishCopyTargetChoiceEntry {
@@ -6012,6 +6620,93 @@ fn finish_copy_target_choice_entry(
     )
 }
 
+/// CR 714.3a + CR 614.12: fold a copy's own entry counters into the counters
+/// delivery collected for it. `retarget_intrinsic_entry_counters_to_copy` seeds
+/// one Lore counter for a copied Saga that lacks a synthesized
+/// `parse_saga_chapters` replacement (e.g. `OutsideGameCardEntry`); when the
+/// copied Saga's own replacement already provides Lore counters, the seeded one
+/// is dropped so the Saga enters with one Lore counter, not two.
+pub(crate) fn fold_copied_entry_counters(
+    delivered: &mut Vec<(crate::types::counter::CounterType, u32)>,
+    copied: Vec<(crate::types::counter::CounterType, u32)>,
+) {
+    if copied
+        .iter()
+        .any(|(ct, _)| *ct == crate::types::counter::CounterType::Lore)
+    {
+        delivered.retain(|(ct, _)| *ct != crate::types::counter::CounterType::Lore);
+    }
+    delivered.extend(copied);
+}
+
+fn witness_for_entering_copy(
+    state: &GameState,
+    source_id: ObjectId,
+) -> Result<crate::types::identifiers::ObjectIncarnationRef, EngineError> {
+    state
+        .objects
+        .get(&source_id)
+        .map(crate::types::identifiers::ObjectIncarnationRef::from_object)
+        .ok_or_else(|| EngineError::InvalidAction("Missing entering copy".to_string()))
+}
+
+/// CR 614.1c + CR 122.6 + CR 614.5 + CR 707.5: one coalesced placement of a
+/// copy's own entry counters, the counters delivery collected before its copied
+/// choice paused it, its intrinsic loyalty (CR 306.5b) when delivery did not
+/// seed it, and its copy-exception counters (CR 707.9e + CR 707.9f).
+fn merge_copy_entry_counters(
+    state: &GameState,
+    source_id: ObjectId,
+    own: Vec<(crate::types::counter::CounterType, u32)>,
+    delivered_counters: Option<Vec<(crate::types::counter::CounterType, u32)>>,
+    exceptions: &[crate::types::ability::ContinuousModification],
+) -> Result<Vec<(crate::types::counter::CounterType, u32)>, EngineError> {
+    let entrant = state
+        .objects
+        .get(&source_id)
+        .ok_or_else(|| EngineError::InvalidAction("Missing entering copy".to_string()))?;
+    let controller = entrant.controller;
+    let independent = match delivered_counters {
+        // Card delivery already seeded the copied intrinsic counters
+        // (`retarget_intrinsic_entry_counters_to_copy`).
+        Some(mut delivered) => {
+            fold_copied_entry_counters(&mut delivered, own);
+            delivered
+        }
+        None if entrant
+            .card_types
+            .core_types
+            .contains(&crate::types::card_type::CoreType::Planeswalker) =>
+        {
+            let values = crate::game::layers::compute_current_copiable_values(state, source_id)
+                .ok_or_else(|| {
+                    EngineError::InvalidAction(
+                        "Missing copiable values for entering copy".to_string(),
+                    )
+                })?;
+            // CR 306.5b: read copiable printed loyalty, not donor counters.
+            // Deferred CR 107.3m gap: an X copier (Mockingbird / Altered Ego)
+            // copying printed-X loyalty must bind its spell's X in a follow-up.
+            own.into_iter()
+                .chain(crate::game::printed_cards::intrinsic_face_entry_counters(
+                    values.printed_loyalty,
+                    values.loyalty,
+                    None,
+                    None,
+                ))
+                .collect()
+        }
+        None => own,
+    };
+    Ok(effects::counters::coalesce_entry_counters(
+        independent
+            .into_iter()
+            .chain(effects::become_copy::entry_exception_counters(
+                state, source_id, controller, source_id, exceptions,
+            )),
+    ))
+}
+
 fn finish_copy_target_choice_entry_counters(
     state: &mut GameState,
     source_id: ObjectId,
@@ -6046,46 +6741,17 @@ fn finish_copy_target_choice_entry_counters(
     };
     let (counters, completion_witness) = match entry_counters {
         CopyEntryCounters::ReplacementsOnly => (counters, None),
-        CopyEntryCounters::Merged { exceptions }
-        | CopyEntryCounters::Settled { exceptions, .. } => {
-            let entrant = state
-                .objects
-                .get(&source_id)
-                .ok_or_else(|| EngineError::InvalidAction("Missing entering copy".to_string()))?;
-            let controller = entrant.controller;
-            let witness = crate::types::identifiers::ObjectIncarnationRef::from_object(entrant);
-            let intrinsic = if entrant
-                .card_types
-                .core_types
-                .contains(&crate::types::card_type::CoreType::Planeswalker)
-            {
-                let values = crate::game::layers::compute_current_copiable_values(state, source_id)
-                    .ok_or_else(|| {
-                        EngineError::InvalidAction(
-                            "Missing copiable values for entering copy".to_string(),
-                        )
-                    })?;
-                // CR 306.5b: read copiable printed loyalty, not donor counters.
-                // Deferred CR 107.3m gap: an X copier (Mockingbird / Altered Ego)
-                // copying printed-X loyalty must bind its spell's X in a follow-up.
-                crate::game::printed_cards::intrinsic_face_entry_counters(
-                    values.printed_loyalty,
-                    values.loyalty,
-                    None,
-                    None,
-                )
-            } else {
-                Vec::new()
-            };
-            let merged = effects::counters::coalesce_entry_counters(
-                counters.into_iter().chain(intrinsic).chain(
-                    effects::become_copy::entry_exception_counters(
-                        state, source_id, controller, source_id, exceptions,
-                    ),
-                ),
-            );
-            (merged, Some(witness))
-        }
+        CopyEntryCounters::Merged {
+            exceptions,
+            delivered_counters,
+        } => (
+            merge_copy_entry_counters(state, source_id, counters, delivered_counters, exceptions)?,
+            Some(witness_for_entering_copy(state, source_id)?),
+        ),
+        CopyEntryCounters::Settled { exceptions, .. } => (
+            merge_copy_entry_counters(state, source_id, counters, None, exceptions)?,
+            Some(witness_for_entering_copy(state, source_id)?),
+        ),
     };
     if !apply_etb_counters(state, source_id, &counters, events) {
         // Ordinary and liminal-token (Merged) callers carry a witness, placed first so the entry tail precedes their caller actions; Meld retains its structurally different completion.
@@ -6139,12 +6805,27 @@ pub(crate) fn resume_copy_target_choice_entry(
         state.finish_active_paused_post_replacement_dispatch();
         return Ok(CopyEntryResumption::Completed);
     }
+    // CR 608.3 + CR 614.12a: if a permanent spell entering as a copy paused at
+    // `apply_etb_counters` before its SpellResolution frame was retired, finish
+    // that frame now that `CounterAdditions` has been popped and exposed it.
+    if state
+        .active_spell_resolution()
+        .is_some_and(|ctx| ctx.object_id == entrant.object_id)
+    {
+        let ctx = state
+            .take_active_spell_resolution()
+            .expect("matching spell-resolution frame was checked above");
+        apply_pending_spell_resolution(state, &ctx, events);
+    }
     use crate::types::game_state::CopyEntryResumeStage;
     let waiting_for = match resume_stage {
         CopyEntryResumeStage::BeforeCounters(plan) => {
             let counters = match &plan.exceptions {
                 None => CopyEntryCounters::ReplacementsOnly,
-                Some(exceptions) => CopyEntryCounters::Merged { exceptions },
+                Some(exceptions) => CopyEntryCounters::Merged {
+                    exceptions,
+                    delivered_counters: plan.delivered_counters,
+                },
             };
             finish_copy_target_choice_entry_counters(
                 state,
@@ -6268,6 +6949,298 @@ fn surface_copy_entry_pause(
     waiting_for
 }
 
+/// Park `source_id`'s battlefield-entry events from `delivery_events` without
+/// discarding any already-parked sibling occurrence (such as a played land's
+/// `LandPlayed` event for City of Traitors).
+fn park_delivered_copy_entry_events(
+    state: &mut GameState,
+    source_id: ObjectId,
+    delivery_events: &[GameEvent],
+) {
+    for event in delivery_events {
+        if is_entry_event_of(event, source_id) {
+            park_pending_entry(state, event.clone());
+        }
+    }
+}
+
+/// CR 614.12 + CR 707.5: outcome of checking a delivered `enter_as_copy` card's
+/// copied self-entry replacements before counters are placed.
+pub(crate) enum DeliveredCopyPreCounterOutcome {
+    /// No linked pre-counter choice paused; fold `copied_counters` into the
+    /// single coalesced ETB counter placement.
+    Continue {
+        copied_counters: Vec<(crate::types::counter::CounterType, u32)>,
+        /// Whether the realized copy also carries a post-counter choice or
+        /// payment that must run if `apply_etb_counters` pauses.
+        has_post_counter_work: bool,
+    },
+    /// A linked "as ~ enters, choose …" replacement paused; `state.waiting_for`
+    /// is installed and the entry event is parked for replay.
+    Paused(PlayerId),
+}
+
+/// CR 608.3 + CR 614.12a: a permanent spell that entered the battlefield as a
+/// copy retires its `SpellResolution` frame before any copied as-enters choice
+/// or counter placement can pause, matching the pre-pause retirement order so
+/// cast provenance is stamped once and concession never finds a buried
+/// `SpellResolution` frame beneath `CounterAdditions` or `PostReplacement`.
+pub(crate) fn retire_spell_resolution_for_delivered_copy(
+    state: &mut GameState,
+    source_id: ObjectId,
+    events: &mut Vec<GameEvent>,
+) {
+    if state
+        .active_spell_resolution()
+        .is_some_and(|ctx| ctx.object_id == source_id)
+    {
+        let ctx = state
+            .take_active_spell_resolution()
+            .expect("matching spell-resolution frame was checked above");
+        apply_pending_spell_resolution(state, &ctx, events);
+    }
+}
+
+/// CR 614.12 + CR 707.5: surface a delivered copy's interactive choice or
+/// payment while parking its entry event BEFORE `surface_copy_entry_pause`
+/// (so `bind_copied_choice_entrant` sees the parked entrant and installs the
+/// `PostReplacement` owner). If `producer` completes inline without pausing,
+/// the parked entry is truncated back out.
+fn try_surface_delivered_copy_pause(
+    state: &mut GameState,
+    source_id: ObjectId,
+    delivery_start: usize,
+    post_actions: &[PendingCounterPostAction],
+    events: &mut Vec<GameEvent>,
+    producer: impl FnOnce(&mut GameState, &mut Vec<GameEvent>) -> Option<WaitingFor>,
+) -> Option<PlayerId> {
+    let prior_park_len = state.deferred_entry_events.len();
+    park_delivered_copy_entry_events(state, source_id, &events[delivery_start..]);
+    if let Some(waiting_for) = surface_copy_entry_pause(state, source_id, post_actions, |state| {
+        producer(state, events)
+    }) {
+        let player = waiting_for.acting_player().unwrap_or(state.active_player);
+        state.set_waiting_for(waiting_for);
+        return Some(player);
+    }
+    state.deferred_entry_events.truncate(prior_park_len);
+    None
+}
+
+/// CR 614.12 + CR 707.5 + CR 607.2d: check a delivered card copy's acquired
+/// self-entry replacements (as-enters roll, linked as-enters choice, enter
+/// tapped, enters-with counters) before the delivery's coalesced counter step.
+pub(crate) fn prepare_delivered_copy_entry_before_counters(
+    state: &mut GameState,
+    source_id: ObjectId,
+    held_exceptions: &[crate::types::ability::ContinuousModification],
+    delivered_counters: &[(crate::types::counter::CounterType, u32)],
+    delivery_start: usize,
+    events: &mut Vec<GameEvent>,
+) -> DeliveredCopyPreCounterOutcome {
+    // CR 614.12 + CR 707.5: evaluate on `copy_entry_board` rather than live
+    // state so a co-entering ability remover (e.g. Humility delivered earlier
+    // in the same simultaneous batch) does not hide the copy's self-entry
+    // replacements.
+    let Some((rolls, choice, linked, modifiers, has_post_counter_work)) = ({
+        let board = super::replacement::copy_entry_board(state, source_id);
+        let has_replacements = board
+            .objects
+            .get(&source_id)
+            .is_some_and(|obj| !obj.replacement_definitions.is_empty());
+        if !has_replacements {
+            None
+        } else {
+            let rolls = board.objects.get(&source_id).is_some_and(|entrant| {
+                entrant
+                    .replacement_definitions
+                    .iter_all()
+                    .any(super::replacement::replacement_rolls_as_it_enters)
+            });
+            let choice =
+                super::replacement::current_self_enter_replacement_choice(&board, source_id);
+            let linked = choice.is_some()
+                && super::replacement::copy_entry_counters_read_choice(&board, source_id);
+            let modifiers = if linked {
+                None
+            } else {
+                Some(
+                    super::replacement::current_self_enter_replacement_modifiers(&board, source_id),
+                )
+            };
+            let has_post_counter_work = choice.is_some()
+                || board.objects.get(&source_id).is_some_and(|entrant| {
+                    entrant
+                        .replacement_definitions
+                        .iter_all()
+                        .any(super::replacement::as_enters_payment_shape_pub)
+                });
+            Some((rolls, choice, linked, modifiers, has_post_counter_work))
+        }
+    }) else {
+        return DeliveredCopyPreCounterOutcome::Continue {
+            copied_counters: Vec::new(),
+            has_post_counter_work: false,
+        };
+    };
+    if rolls {
+        effects::record_runtime_unimplemented(state, source_id, "copied_as_enters_roll");
+    }
+    if let Some(choice) = choice
+        .as_ref()
+        .filter(|_| linked)
+        .cloned()
+        .map(super::replacement::copy_entry_choice_without_linked_counters)
+    {
+        if let Some(entrant) = state
+            .objects
+            .get(&source_id)
+            .map(crate::types::identifiers::ObjectIncarnationRef::from_object)
+        {
+            let pending_counters = crate::types::game_state::CopyEntryPendingCounters {
+                exceptions: Some(held_exceptions.to_vec()),
+                delivered_counters: Some(delivered_counters.to_vec()),
+                replay_entry_events: EntryEventReplay::Required,
+            };
+            let post_actions = vec![PendingCounterPostAction::FinishCopyTargetChoiceEntry {
+                entrant,
+                resume_stage: crate::types::game_state::CopyEntryResumeStage::BeforeCounters(
+                    Box::new(pending_counters),
+                ),
+            }];
+            if let Some(player) = try_surface_delivered_copy_pause(
+                state,
+                source_id,
+                delivery_start,
+                &post_actions,
+                events,
+                |state, events| {
+                    apply_post_replacement_effect(
+                        state,
+                        &choice,
+                        ContinuationSubjects::affected_only(Some(source_id)),
+                        None,
+                        Some(&ReplacementEvent::Moved),
+                        HashSet::new(),
+                        events,
+                    )
+                },
+            ) {
+                return DeliveredCopyPreCounterOutcome::Paused(player);
+            }
+        }
+        return DeliveredCopyPreCounterOutcome::Continue {
+            copied_counters: Vec::new(),
+            has_post_counter_work: false,
+        };
+    }
+    let modifiers = modifiers.expect("unlinked copy entry computed modifiers");
+    if let Some(tapped) = modifiers.enter_tapped {
+        if state.objects.contains_key(&source_id) {
+            crate::game::object_state::resolve_and_apply_object_edit(
+                state,
+                source_id,
+                crate::types::resolved_commands::ResolvedObjectStatus::Tapped,
+                tapped,
+            )
+            .expect("a present entering copy accepts its entry tap state");
+        }
+    }
+    DeliveredCopyPreCounterOutcome::Continue {
+        copied_counters: modifiers.counters,
+        has_post_counter_work,
+    }
+}
+
+/// CR 614.12 + CR 707.5: park a delivered card copy's entry event and register
+/// its `FinishCopyTargetChoiceEntry` completion whenever `apply_etb_counters`
+/// pauses (e.g. Hardened Scales + Branching Evolution ordering), so conceding
+/// abandons the pending entry and answering replays ETB observers (and any
+/// owed post-counter copied choice or payment).
+pub(crate) fn park_delivered_copy_counter_pause(
+    state: &mut GameState,
+    source_id: ObjectId,
+    has_post_counter_work: bool,
+    delivery_events: &[GameEvent],
+) {
+    let Some(entrant) = state
+        .objects
+        .get(&source_id)
+        .map(crate::types::identifiers::ObjectIncarnationRef::from_object)
+    else {
+        return;
+    };
+    park_delivered_copy_entry_events(state, source_id, delivery_events);
+    let resume_stage = if has_post_counter_work {
+        crate::types::game_state::CopyEntryResumeStage::ChoiceOwedAfterCounters
+    } else {
+        crate::types::game_state::CopyEntryResumeStage::ReplacementsSettled
+    };
+    super::effects::counters::append_pending_counter_post_actions(
+        state,
+        vec![PendingCounterPostAction::FinishCopyTargetChoiceEntry {
+            entrant,
+            resume_stage,
+        }],
+    );
+}
+
+/// CR 614.12 + CR 707.5: surface an unlinked copied as-enters choice (e.g.
+/// Spark Double copying Painter's Servant) or copied entry payment (e.g.
+/// Clone copying Minion of the Wastes) after a delivered card copy's counters
+/// finish inline.
+pub(crate) fn surface_delivered_copy_post_counter_choices(
+    state: &mut GameState,
+    source_id: ObjectId,
+    delivery_start: usize,
+    events: &mut Vec<GameEvent>,
+) -> Option<PlayerId> {
+    let (has_replacements, choice) = {
+        let board = super::replacement::copy_entry_board(state, source_id);
+        let has_replacements = board
+            .objects
+            .get(&source_id)
+            .is_some_and(|obj| !obj.replacement_definitions.is_empty());
+        let choice = has_replacements
+            .then(|| super::replacement::current_self_enter_replacement_choice(&board, source_id))
+            .flatten();
+        (has_replacements, choice)
+    };
+    if !has_replacements {
+        return None;
+    }
+    if let Some(choice) = choice {
+        if let Some(player) = try_surface_delivered_copy_pause(
+            state,
+            source_id,
+            delivery_start,
+            &[],
+            events,
+            |state, events| {
+                apply_post_replacement_effect(
+                    state,
+                    &choice,
+                    ContinuationSubjects::affected_only(Some(source_id)),
+                    None,
+                    Some(&ReplacementEvent::Moved),
+                    HashSet::new(),
+                    events,
+                )
+            },
+        ) {
+            return Some(player);
+        }
+    }
+    try_surface_delivered_copy_pause(
+        state,
+        source_id,
+        delivery_start,
+        &[],
+        events,
+        |state, events| super::replacement::surface_copied_entry_payment(state, source_id, events),
+    )
+}
+
 fn finish_copy_target_choice_entry_after_counters(
     state: &mut GameState,
     source_id: ObjectId,
@@ -6317,6 +7290,31 @@ fn finish_copy_target_choice_entry_after_counters(
         }
     }
 
+    // CR 509.4 + CR 614.12a: a ControllerChooses liminal entry is settled at
+    // this pausable preflush, after its realized copy body and mandatory
+    // entry choices, before its entry events publish. The synchronous flush
+    // below must never be asked to choose. A prompt parks this tail (the
+    // `FinishCopyTargetChoiceEntry` stage is closed once resumed, so replaying
+    // it skips the already-settled choice/payment checks).
+    if super::effects::token::settle_pending_token_entry_blocking(state, source_id, events) {
+        let entrant = state
+            .objects
+            .get(&source_id)
+            .map(crate::types::identifiers::ObjectIncarnationRef::from_object)
+            .ok_or_else(|| EngineError::InvalidAction("Missing entering copy".to_string()))?;
+        let mut actions = vec![PendingCounterPostAction::FinishCopyTargetChoiceEntry {
+            entrant,
+            resume_stage: crate::types::game_state::CopyEntryResumeStage::ReplacementsSettled,
+        }];
+        actions.extend(counter_pause_post_actions.clone());
+        super::effects::counters::stash_pending_counter_post_actions(
+            state,
+            EffectKind::CopyTokenOf,
+            source_id,
+            actions,
+        );
+        return Ok(Some(state.waiting_for.clone()));
+    }
     // CR 400.7 + CR 403.3 + CR 614.12a: the copy is realized and every mandatory as-enters
     // choice is answered — the first instant the token IS the thing that entered. Placed before
     // the replay/batch-drain/aura blocks so their pause returns cannot strand a parked entry.
@@ -6362,16 +7360,6 @@ fn finish_copy_target_choice_entry_after_counters(
     // a later nested choice returned above and therefore keeps the drain
     // resident with its event context intact.
     state.finish_active_paused_post_replacement_dispatch();
-    // CR 702.49c: a ninjutsu entry that deferred `BatchCompletion::NinjutsuPlacement`
-    // while paused on `CopyTargetChoice` must run combat placement after the copy
-    // resolves (mirrors the `ReturnAsAuraTarget` batch drain in engine.rs).
-    if replay_entry_events == EntryEventReplay::Required && state.active_batch_delivery().is_some()
-    {
-        crate::game::zone_pipeline::drain_pending_batch_deliveries(state, events);
-        if !matches!(state.waiting_for, WaitingFor::Priority { .. }) {
-            return Ok(Some(state.waiting_for.clone()));
-        }
-    }
     // CR 303.4f + CR 303.4g: Copy Enchantment (and any "enter as a copy of an
     // enchantment" effect) can realize into an Aura only AFTER `BecomeCopy` has
     // applied the copied characteristics. `BecomeCopy` is resolved post-entry, so
@@ -6379,12 +7367,18 @@ fn finish_copy_target_choice_entry_after_counters(
     // slot ran in `move_object` — that consult was skipped and the copy sits
     // unattached, dying to the CR 704.5m unattached-Aura SBA before its copied
     // "level up"/Class ability can matter. Resolve the entering Aura's attachment
-    // now that the copy is realized and layers are flushed. This runs LAST — after
-    // the entry-trigger replay and batch drain above — so a multi-host player
-    // choice can pause on `ReturnAsAuraTarget` with nothing left to strand along
-    // the NON-liminal (real Copy Enchantment) caller: the pause resumes straight
-    // to priority, and any entry trigger already placed on the stack resolves with
-    // the host chosen (CR 303.4f). The auto-attach (0/1 host) branch never pauses.
+    // now that the copy is realized and layers are flushed. This runs after the
+    // entry-trigger replay but BEFORE the batch drain below: the host is judged
+    // as the Aura enters (CR 303.4f), on the board before its entry event, and
+    // the paused entry that holds the batch is the carrier that board is rebuilt
+    // from — draining first would settle that carrier and put every co-entrant
+    // on the live board the consult reads. A multi-host player choice therefore
+    // pauses on `ReturnAsAuraTarget` with the batch still parked; the aura-host
+    // resume in engine.rs attaches on the judged board, then drains the batch
+    // (and, for the liminal caller, the parked continuation below), and any
+    // entry trigger already placed on the stack resolves with the host chosen.
+    // The auto-attach (0/1 host) branch never pauses and falls through to the
+    // drain.
     //
     // CR 616.1: the `NeedsChoice` arm below is a PAUSE, so it owes the same
     // carrier the ETB-counter pause above owes — `counter_pause_post_actions`
@@ -6398,12 +7392,12 @@ fn finish_copy_target_choice_entry_after_counters(
     // is not a property the engine should depend on.
     let child_stack_start = state.resolution_stack.capture_child_boundary();
     match crate::game::zone_pipeline::resolve_entering_aura_attachment(state, source_id, events) {
-        // CR 303.4g does NOT apply on this route: this entrant already ENTERED the
-        // battlefield as a non-Aura (Copy Enchantment enters as a plain enchantment)
-        // and only became an Aura when `BecomeCopy` realized post-entry. It cannot be
-        // un-entered, and CR 303.4g's "isn't created" clause governs only an object
-        // still in the act of entering — so the CR 704.5m unattached-Aura state-based
-        // action owns it. Same disposition as `Attached`: nothing to do here.
+        // CR 303.4g on this route: a copied CARD Aura with no legal host was
+        // already denied before its entry published (above), so `NoLegalHost`
+        // here is reachable only where that pre-replay decide does not run —
+        // liminal/token entrants (denied on their pre-creation seams) and
+        // entrants already attached or off the battlefield. Same disposition
+        // as `Attached` for those: nothing further to do here.
         crate::game::zone_pipeline::EnteringAuraAttachment::NotApplicable
         | crate::game::zone_pipeline::EnteringAuraAttachment::Attached
         | crate::game::zone_pipeline::EnteringAuraAttachment::NoLegalHost => {}
@@ -6450,6 +7444,16 @@ fn finish_copy_target_choice_entry_after_counters(
                     controller,
                 )),
             });
+            return Ok(Some(state.waiting_for.clone()));
+        }
+    }
+    // CR 702.49c: a ninjutsu entry that deferred `BatchCompletion::NinjutsuPlacement`
+    // while paused on `CopyTargetChoice` must run combat placement after the copy
+    // resolves (mirrors the `ReturnAsAuraTarget` batch drain in engine.rs).
+    if replay_entry_events == EntryEventReplay::Required && state.active_batch_delivery().is_some()
+    {
+        crate::game::zone_pipeline::drain_pending_batch_deliveries(state, events);
+        if !matches!(state.waiting_for, WaitingFor::Priority { .. }) {
             return Ok(Some(state.waiting_for.clone()));
         }
     }
@@ -6673,6 +7677,7 @@ pub(crate) fn is_entry_event_of(event: &GameEvent, source_id: ObjectId) -> bool 
         | GameEvent::LandPlayed { object_id, .. } => *object_id == source_id,
         GameEvent::Attached { attachment_id, .. } => *attachment_id == source_id,
         GameEvent::GameStarted
+        | GameEvent::LibraryPileDisclosed(_)
         | GameEvent::HiddenSearchViewed { .. }
         | GameEvent::TurnStarted { .. }
         | GameEvent::ExtraTurnCreated { .. }
@@ -6698,6 +7703,7 @@ pub(crate) fn is_entry_event_of(event: &GameEvent, source_id: ObjectId) -> bool 
         | GameEvent::CreatureExerted { .. }
         | GameEvent::CreatureEnlisted { .. }
         | GameEvent::ArmyAmassed { .. }
+        | GameEvent::Explored { .. }
         | GameEvent::Foretold { .. }
         | GameEvent::BecameForetold { .. }
         | GameEvent::PlayerLost { .. }
@@ -6721,6 +7727,8 @@ pub(crate) fn is_entry_event_of(event: &GameEvent, source_id: ObjectId) -> bool 
         | GameEvent::DamageDealt { .. }
         | GameEvent::DamagePrevented { .. }
         | GameEvent::SpellCountered { .. }
+        // CR 733.1: a cancelled cast is the undone action itself, never a replacement candidate.
+        | GameEvent::SpellCastCancelled { .. }
         | GameEvent::CounterAdded { .. }
         | GameEvent::SagaChapterAbilityResolved { .. }
         | GameEvent::ObjectIntensified { .. }
@@ -6842,6 +7850,7 @@ fn parked_event_holds(parked: &GameEvent, event: &GameEvent) -> bool {
                     && parked_record.turn_zone_change_index == record.turn_zone_change_index
         ),
         GameEvent::GameStarted
+        | GameEvent::LibraryPileDisclosed(_)
         | GameEvent::HiddenSearchViewed { .. }
         | GameEvent::TurnStarted { .. }
         | GameEvent::ExtraTurnCreated { .. }
@@ -6867,6 +7876,7 @@ fn parked_event_holds(parked: &GameEvent, event: &GameEvent) -> bool {
         | GameEvent::CreatureExerted { .. }
         | GameEvent::CreatureEnlisted { .. }
         | GameEvent::ArmyAmassed { .. }
+        | GameEvent::Explored { .. }
         | GameEvent::Foretold { .. }
         | GameEvent::BecameForetold { .. }
         | GameEvent::PlayerLost { .. }
@@ -6891,6 +7901,8 @@ fn parked_event_holds(parked: &GameEvent, event: &GameEvent) -> bool {
         | GameEvent::DamageDealt { .. }
         | GameEvent::DamagePrevented { .. }
         | GameEvent::SpellCountered { .. }
+        // CR 733.1: a cancelled cast is the undone action itself, never a replacement candidate.
+        | GameEvent::SpellCastCancelled { .. }
         | GameEvent::CounterAdded { .. }
         | GameEvent::SagaChapterAbilityResolved { .. }
         | GameEvent::ObjectIntensified { .. }
@@ -7290,6 +8302,7 @@ fn parked_entry_is_of_incarnation(event: &GameEvent, entrant: ObjectIncarnationR
                 entry_record_is_of_incarnation(record, entrant.incarnation)
             }
             GameEvent::GameStarted
+            | GameEvent::LibraryPileDisclosed(_)
             | GameEvent::HiddenSearchViewed { .. }
             | GameEvent::TurnStarted { .. }
             | GameEvent::ExtraTurnCreated { .. }
@@ -7314,6 +8327,7 @@ fn parked_entry_is_of_incarnation(event: &GameEvent, entrant: ObjectIncarnationR
             | GameEvent::CreatureExerted { .. }
             | GameEvent::CreatureEnlisted { .. }
             | GameEvent::ArmyAmassed { .. }
+            | GameEvent::Explored { .. }
             | GameEvent::Foretold { .. }
             | GameEvent::BecameForetold { .. }
             | GameEvent::PlayerLost { .. }
@@ -7338,6 +8352,8 @@ fn parked_entry_is_of_incarnation(event: &GameEvent, entrant: ObjectIncarnationR
             | GameEvent::DamageDealt { .. }
             | GameEvent::DamagePrevented { .. }
             | GameEvent::SpellCountered { .. }
+            // CR 733.1: a cancelled cast is the undone action itself, never a replacement candidate.
+            | GameEvent::SpellCastCancelled { .. }
             | GameEvent::CounterAdded { .. }
             | GameEvent::SagaChapterAbilityResolved { .. }
             | GameEvent::ObjectIntensified { .. }
@@ -7774,6 +8790,7 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
                 ..
             } if *parked_id == object_id => Some((record.owner, record.arrival.controller)),
             GameEvent::GameStarted
+            | GameEvent::LibraryPileDisclosed(_)
             | GameEvent::HiddenSearchViewed { .. }
             | GameEvent::TurnStarted { .. }
             | GameEvent::ExtraTurnCreated { .. }
@@ -7799,6 +8816,7 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
             | GameEvent::CreatureExerted { .. }
             | GameEvent::CreatureEnlisted { .. }
             | GameEvent::ArmyAmassed { .. }
+            | GameEvent::Explored { .. }
             | GameEvent::Foretold { .. }
             | GameEvent::BecameForetold { .. }
             | GameEvent::PlayerLost { .. }
@@ -7823,6 +8841,8 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
             | GameEvent::DamageDealt { .. }
             | GameEvent::DamagePrevented { .. }
             | GameEvent::SpellCountered { .. }
+            // CR 733.1: a cancelled cast is the undone action itself, never a replacement candidate.
+            | GameEvent::SpellCastCancelled { .. }
             | GameEvent::CounterAdded { .. }
             | GameEvent::SagaChapterAbilityResolved { .. }
             | GameEvent::ObjectIntensified { .. }
@@ -7943,6 +8963,7 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
                 .map(|obj| (obj.owner, obj.controller))
         }),
         GameEvent::GameStarted
+        | GameEvent::LibraryPileDisclosed(_)
         | GameEvent::HiddenSearchViewed { .. }
         | GameEvent::TurnStarted { .. }
         | GameEvent::ExtraTurnCreated { .. }
@@ -7967,6 +8988,7 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
         | GameEvent::CreatureExerted { .. }
         | GameEvent::CreatureEnlisted { .. }
         | GameEvent::ArmyAmassed { .. }
+        | GameEvent::Explored { .. }
         | GameEvent::Foretold { .. }
         | GameEvent::BecameForetold { .. }
         | GameEvent::PlayerLost { .. }
@@ -7990,6 +9012,8 @@ fn parked_entrant_left_the_game(state: &GameState, event: &GameEvent) -> bool {
         | GameEvent::DamageDealt { .. }
         | GameEvent::DamagePrevented { .. }
         | GameEvent::SpellCountered { .. }
+        // CR 733.1: a cancelled cast is the undone action itself, never a replacement candidate.
+        | GameEvent::SpellCastCancelled { .. }
         | GameEvent::CounterAdded { .. }
         | GameEvent::SagaChapterAbilityResolved { .. }
         | GameEvent::ObjectIntensified { .. }
@@ -8613,6 +9637,12 @@ pub(super) fn resolve_post_replacement_chain(
     // enclosing instruction's settled discard is still the antecedent of
     // that instruction's later clauses, including after a child prompt.
     let settled_discard = state.settled_discards_this_way.take();
+    // CR 608.2c + CR 614.6: the substitute's own top-level reset must not erase
+    // the enclosing PutAtLibraryPosition instruction's saved library-arrival
+    // result. For example, replacing Clash of Elements' damage with Crumbling
+    // Sanctuary's card exiles resolves a substitute chain; the final sentence
+    // still asks whether the earlier top move itself put the card in a library.
+    let enclosing_put_at_library_position_arrived = state.last_put_at_library_position_arrived;
     // CR 608.2c + CR 614.6: the substitute's own top-level reset clears the
     // enclosing chain's tracked set, but that set ("cards exiled this way") is
     // still the antecedent of the enclosing instruction's later clauses: Hex
@@ -8623,6 +9653,7 @@ pub(super) fn resolve_post_replacement_chain(
     let enclosing_modal_instruction = state.resolving_modal_instruction;
     let _ = effects::resolve_ability_chain(state, resolved, events, 0);
     state.settled_discards_this_way = settled_discard;
+    state.last_put_at_library_position_arrived = enclosing_put_at_library_position_arrived;
 
     match &state.waiting_for {
         WaitingFor::Priority { .. } => {
@@ -8770,6 +9801,12 @@ pub(crate) fn dispatch_pending_post_replacement_effect(
     let adopts = source.is_some_and(|entrant| entrant_entry_is_pending(state, entrant))
         && as_enters_roll_chain_mut(state).is_some();
     let (continuation, dispatch) = state.begin_post_replacement_dispatch()?;
+    if let Some(Some(capture)) = state.staged_library_shuffle_captures.iter_mut().next_back() {
+        if capture.rider_frame == Some(dispatch.frame()) && capture.rider_dispatch.is_none() {
+            capture.rider_dispatch = Some(dispatch);
+            capture.rider_applied.clone_from(&replacement_applied);
+        }
+    }
     if let Some(amount) = scope.amount {
         state.last_effect_count = Some(amount);
     }
@@ -8831,6 +9868,11 @@ pub(crate) fn dispatch_pending_post_replacement_effect(
             ),
         })
     };
+    if let Some(Some(capture)) = state.staged_library_shuffle_captures.iter_mut().next_back() {
+        if capture.rider_dispatch == Some(dispatch) {
+            capture.rider_dispatch = None;
+        }
+    }
     // CR 614.12a + CR 616.1g: classify by what OWNS the outstanding prompt, never
     // by whether the two-deep positional accessor can currently see this frame.
     // The predecessor asked `active_post_replacement_drains()`, which returns None
@@ -9143,21 +10185,9 @@ pub(crate) fn apply_pending_spell_resolution(
         );
     }
 
-    // CR 702.185a: Warp delayed trigger setup.
+    // CR 702.185a: same epilogue as the ordinary resolution tail in `stack.rs`.
     if ctx.casting_variant == CastingVariant::Warp {
-        let has_warp = state.objects.get(&ctx.object_id).is_some_and(|obj| {
-            obj.keywords
-                .iter()
-                .any(|k| matches!(k, crate::types::keywords::Keyword::Warp(_)))
-        });
-        if has_warp {
-            super::stack::create_warp_delayed_trigger(
-                state,
-                ctx.object_id,
-                cast_time_controller,
-                events,
-            );
-        }
+        super::stack::apply_warp_cast_epilogue(state, ctx.object_id, cast_time_controller, events);
     }
 
     // CR 702.190b: Sneak-cast permanent also enters attacking alongside the
@@ -9330,6 +10360,7 @@ pub(super) fn apply_etb_counters(
                         // CR 614.16: entering-with-counters placements are
                         // replacement-driven entry modifications.
                         cause: CounterCause::ReplacementOrPrevention,
+                        ability_tag: None,
                     }
                 })
                 .collect();
@@ -9740,6 +10771,7 @@ pub(super) fn resume_pending_liminal_token_entry(
 
 #[cfg(test)]
 mod tests {
+    use crate::game::object_reads::Reader;
     use std::collections::HashSet;
 
     use super::super::game_object::GameObject;
@@ -10322,7 +11354,7 @@ mod tests {
         assert!(state.players[0].graveyard.contains(&draw));
         assert_eq!(
             state.objects[&conniver]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0),
@@ -10472,6 +11504,7 @@ mod tests {
                 // Emulated effect placement under test (untagged def:
                 // unobservable, but semantically an effect event).
                 cause: CounterCause::ResolvingEffect,
+                ability_tag: None,
             },
             count: 2,
             applied: std::collections::HashSet::new(),
@@ -10489,7 +11522,7 @@ mod tests {
         apply_as_current(&mut state, GameAction::ChooseReplacement { index: 0 }).expect("accept");
 
         let counters_on_target = *state.objects[&target]
-            .counters
+            .counters(Reader::Outside)
             .get(&CounterType::Plus1Plus1)
             .unwrap_or(&0);
         assert_eq!(
@@ -10656,7 +11689,9 @@ mod tests {
             "the chosen ordering's last-applied untap write must win on the resumed entry"
         );
         assert_eq!(
-            *obj.counters.get(&CounterType::Plus1Plus1).unwrap_or(&0),
+            *obj.counters(Reader::Outside)
+                .get(&CounterType::Plus1Plus1)
+                .unwrap_or(&0),
             1,
             "resumed entry must receive the EntersWithAdditionalCounters static \
              (CR 614.1c) — the divergent resume copy dropped the statics snapshot"
@@ -10749,8 +11784,16 @@ mod tests {
             "entrant must be on the battlefield"
         );
         // CR 613.4b: base power/toughness set to 7/7.
-        assert_eq!(obj.power, Some(7), "entrant power must be set to 7");
-        assert_eq!(obj.toughness, Some(7), "entrant toughness must be set to 7");
+        assert_eq!(
+            obj.power(Reader::Outside),
+            Some(7),
+            "entrant power must be set to 7"
+        );
+        assert_eq!(
+            obj.toughness(Reader::Outside),
+            Some(7),
+            "entrant toughness must be set to 7"
+        );
         // CR 613.1d: Creature type added.
         assert!(
             obj.card_types.core_types.contains(&CoreType::Creature),
@@ -10774,7 +11817,7 @@ mod tests {
         evaluate_layers(&mut state);
         let obj = &state.objects[&entrant];
         assert_eq!(
-            obj.power,
+            obj.power(Reader::Outside),
             Some(7),
             "CR 208.2b: 7/7 must persist after the host leaves"
         );
@@ -10807,10 +11850,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&entrant).unwrap();
             obj.card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
 
         let mut events = Vec::new();
@@ -10827,12 +11870,12 @@ mod tests {
         evaluate_layers(&mut state);
         let obj = &state.objects[&entrant];
         assert_eq!(
-            obj.power,
+            obj.power(Reader::Outside),
             Some(2),
             "non-historic creature power must be unchanged"
         );
         assert_eq!(
-            obj.toughness,
+            obj.toughness(Reader::Outside),
             Some(2),
             "non-historic creature toughness must be unchanged"
         );
@@ -10872,7 +11915,7 @@ mod tests {
         evaluate_layers(&mut state);
         let obj = &state.objects[&preexisting];
         assert_ne!(
-            obj.power,
+            obj.power(Reader::Outside),
             Some(7),
             "a pre-existing artifact must not be animated into a 7/7"
         );
@@ -11220,7 +12263,8 @@ mod tests {
         let mut events = Vec::new();
         let _ = apply_damage_after_replacement(&mut state, &_ctx, damage_event, false, &mut events);
         assert_eq!(
-            state.objects[&target].damage_marked, 0,
+            state.objects[&target].damage_marked(Reader::Outside),
+            0,
             "zero-amount damage event applies zero damage"
         );
     }
@@ -11597,6 +12641,7 @@ mod tests {
         let spec = TokenSpec {
             blocking_attacker: None,
             blocking_attacker_incarnation: None,
+            blocking_choice: Default::default(),
             characteristics: TokenCharacteristics {
                 display_name: "Soldier".to_string(),
                 power: Some(2),
@@ -11618,6 +12663,7 @@ mod tests {
             source_id: ObjectId(1),
             controller: PlayerId(0),
             attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+            copied_face: None,
         };
 
         let battlefield_before = state.battlefield.clone();
@@ -11657,8 +12703,8 @@ mod tests {
         let token = &state.objects[&token_id];
         assert!(token.is_token, "created object must be marked as a token");
         assert_eq!(token.name, "Soldier");
-        assert_eq!(token.power, Some(2));
-        assert_eq!(token.toughness, Some(2));
+        assert_eq!(token.power(Reader::Outside), Some(2));
+        assert_eq!(token.toughness(Reader::Outside), Some(2));
         assert!(token.card_types.core_types.contains(&CoreType::Creature));
         assert!(token.card_types.subtypes.iter().any(|s| s == "Soldier"));
         assert_eq!(token.color, vec![ManaColor::White]);
@@ -11733,6 +12779,7 @@ mod tests {
         let treasure_spec = TokenSpec {
             blocking_attacker: None,
             blocking_attacker_incarnation: None,
+            blocking_choice: Default::default(),
             characteristics: TokenCharacteristics {
                 display_name: "Treasure".to_string(),
                 power: None,
@@ -11754,6 +12801,7 @@ mod tests {
             source_id: replacement_source,
             controller: PlayerId(0),
             attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+            copied_face: None,
         };
         let battlefield_before = state.battlefield.clone();
 
@@ -11901,6 +12949,7 @@ mod tests {
             spec: Box::new(TokenSpec {
                 blocking_attacker: None,
                 blocking_attacker_incarnation: None,
+                blocking_choice: Default::default(),
                 characteristics: TokenCharacteristics {
                     display_name: "Treasure".to_string(),
                     power: None,
@@ -11922,6 +12971,7 @@ mod tests {
                 source_id: replacement_source,
                 controller: PlayerId(0),
                 attach_to: crate::types::proposed_event::TokenHostRequest::NotRequested,
+                copied_face: None,
             }),
             copy: None,
             enter_tapped: crate::types::proposed_event::EtbTapState::Unspecified,
@@ -12419,7 +13469,7 @@ mod tests {
             .objects
             .get_mut(&marked_exile)
             .unwrap()
-            .counters
+            .counters_mut(Reader::Outside)
             .insert(CounterType::Generic("takeover".to_string()), 1);
         let unmarked_exile = make_creature(&mut state, 2, Zone::Exile);
         let bf_creature = make_creature(&mut state, 3, Zone::Battlefield);
@@ -12667,10 +13717,10 @@ mod tests {
         // These creatures must survive the public answer's state-based actions.
         for id in [shield, damage_source, recipient] {
             let object = initial.objects.get_mut(&id).unwrap();
-            object.power = Some(2);
-            object.toughness = Some(2);
-            object.base_power = Some(2);
-            object.base_toughness = Some(2);
+            object.set_power(Some(2));
+            object.set_toughness(Some(2));
+            object.set_copiable_base_power(Some(2));
+            object.set_copiable_base_toughness(Some(2));
             object.base_card_types = object.card_types.clone();
         }
         let scry_card = create_object(
@@ -12757,7 +13807,9 @@ mod tests {
                 Some(crate::types::game_state::DrainStatus::Paused)
             ));
             assert!(
-                state.objects[&recipient].counters.is_empty(),
+                state.objects[&recipient]
+                    .counters(Reader::Outside)
+                    .is_empty(),
                 "tail must wait for answer"
             );
             assert!(state.players[1].hand.is_empty());
@@ -12773,12 +13825,14 @@ mod tests {
             // and source controller until every instruction has completed.
             assert_eq!(
                 state.objects[&recipient]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Plus1Plus1),
                 Some(&3)
             );
-            assert!(state.objects[&shield].counters.is_empty());
-            assert!(state.objects[&damage_source].counters.is_empty());
+            assert!(state.objects[&shield].counters(Reader::Outside).is_empty());
+            assert!(state.objects[&damage_source]
+                .counters(Reader::Outside)
+                .is_empty());
             assert_eq!(state.players[1].hand.len(), 1);
             assert!(state.players[0].hand.is_empty());
             assert_eq!(answer.events.iter().filter(|event| matches!(event,
@@ -12794,7 +13848,7 @@ mod tests {
             assert_eq!(state.players[1].hand.len(), 1, "tail must not run twice");
             assert_eq!(
                 state.objects[&recipient]
-                    .counters
+                    .counters(Reader::Outside)
                     .get(&CounterType::Plus1Plus1),
                 Some(&3)
             );
@@ -13324,10 +14378,10 @@ mod tests {
         {
             let obj = state.objects.get_mut(&bear).unwrap();
             obj.base_name = "Bear".to_string();
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
         }
 
         // Callidus Assassin enters via an Optional `Moved` replacement that
@@ -13362,10 +14416,10 @@ mod tests {
             obj.base_name = "Callidus Assassin".to_string();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(3);
-            obj.base_toughness = Some(3);
-            obj.power = Some(3);
-            obj.toughness = Some(3);
+            obj.set_copiable_base_power(Some(3));
+            obj.set_copiable_base_toughness(Some(3));
+            obj.set_power(Some(3));
+            obj.set_toughness(Some(3));
             obj.replacement_definitions.push(
                 ReplacementDefinition::new(ReplacementEvent::Moved)
                     // CR 614.12: A replacement on a card entering the
@@ -13460,16 +14514,18 @@ mod tests {
             valid_targets.contains(&bear),
             "opponent's Bear must be a valid copy target"
         );
+        // CR 614.12a + CR 707.5: the copy target choice is made before the
+        // permanent enters the battlefield, so Callidus is still on the stack
+        // and no battlefield entry has been published or deferred yet.
         assert_eq!(
-            state.deferred_entry_events.len(),
-            1,
-            "Callidus's battlefield-entry ZoneChanged must be deferred for replay"
+            state.objects[&callidus].zone,
+            Zone::Stack,
+            "Callidus must still be on the stack while choosing a copy target"
         );
-        assert!(matches!(
-            state.deferred_entry_events[0].event,
-            GameEvent::ZoneChanged { object_id, to, .. }
-                if object_id == callidus && to == Zone::Battlefield
-        ));
+        assert!(
+            state.deferred_entry_events.is_empty(),
+            "no battlefield entry may be published or deferred before the copy target is chosen"
+        );
 
         // ── Pick Bear as the copy target ───────────────────────────────────
         apply_as_current(
@@ -13843,16 +14899,22 @@ mod tests {
         );
     }
 
-    /// CR 303.4g + CR 704.5m: With NO legal host on the battlefield, the copied
-    /// Aura stays unattached (the engine's post-entry equivalent of "it doesn't
-    /// enter") and is moved to its owner's graveyard by the unattached-Aura SBA.
+    /// CR 303.4g + CR 707.5: With NO legal host on the battlefield, a
+    /// stack-origin Copy Enchantment becoming an Aura never enters the
+    /// battlefield — it is put directly from the stack into its owner's
+    /// graveyard instead of entering (no battlefield entry, no SBA needed).
     #[test]
-    fn copy_enchantment_becomes_aura_copy_with_no_host_dies_to_sba() {
+    fn copy_enchantment_becomes_aura_copy_with_no_host_goes_directly_to_graveyard() {
         let (mut state, copy_ench, _aura, _hosts) = drive_copy_enchantment_of_aura(0);
+        assert_eq!(
+            state.objects[&copy_ench].zone,
+            Zone::Stack,
+            "CR 614.12a: Copy Enchantment must remain on the stack during CopyTargetChoice"
+        );
 
         // The only battlefield permanent is the Aura source itself (an
         // Enchantment, not a creature), so "Enchant creature" has no legal host.
-        apply_as_current(
+        let result = apply_as_current(
             &mut state,
             GameAction::ChooseTarget {
                 target: Some(crate::types::ability::TargetRef::Object(_aura)),
@@ -13861,20 +14923,35 @@ mod tests {
         .expect("pick the Aura as the copy source");
 
         assert!(
-            state.objects[&copy_ench].attached_to.is_none(),
-            "with no legal host the copied Aura must stay unattached"
-        );
-
-        let mut events = Vec::new();
-        crate::game::sba::check_state_based_actions(&mut state, &mut events);
-        assert!(
             !state.battlefield.contains(&copy_ench),
-            "CR 704.5m: an unattached Aura copy must be moved off the battlefield by SBA"
+            "CR 303.4g: an unhostable copied Aura must never enter the battlefield"
         );
         assert_eq!(
             state.objects[&copy_ench].zone,
             Zone::Graveyard,
-            "CR 303.4g: the unattached Aura copy goes to its owner's graveyard"
+            "CR 303.4g: a stack-origin copied Aura with no legal host goes straight to its owner's graveyard"
+        );
+        assert!(
+            !result.events.iter().any(|event| matches!(
+                event,
+                GameEvent::ZoneChanged { object_id, to: Zone::Battlefield, .. }
+                    if *object_id == copy_ench
+            )),
+            "CR 303.4g + CR 707.5: denied copy must publish zero battlefield entries: {:?}",
+            result.events
+        );
+        assert!(
+            result.events.iter().any(|event| matches!(
+                event,
+                GameEvent::ZoneChanged {
+                    object_id,
+                    from: Some(Zone::Stack),
+                    to: Zone::Graveyard,
+                    ..
+                } if *object_id == copy_ench
+            )),
+            "CR 303.4g: stack-origin denied copy must move directly Stack -> Graveyard: {:?}",
+            result.events
         );
     }
 
@@ -13948,6 +15025,7 @@ mod tests {
             owner: PlayerId(0),
             copy: Box::new(CopyTokenSpec {
                 blocking_attacker: None,
+                blocking_choice: Default::default(),
                 values: Box::new(values),
                 display: crate::game::game_object::DisplayIdentity {
                     display_source: crate::game::game_object::DisplaySource::Token,
@@ -14217,10 +15295,10 @@ mod tests {
             obj.base_name = "Denry Klin, Editor in Chief".to_string();
             obj.card_types.core_types.push(CoreType::Creature);
             obj.base_card_types.core_types.push(CoreType::Creature);
-            obj.base_power = Some(2);
-            obj.base_toughness = Some(2);
-            obj.power = Some(2);
-            obj.toughness = Some(2);
+            obj.set_copiable_base_power(Some(2));
+            obj.set_copiable_base_toughness(Some(2));
+            obj.set_power(Some(2));
+            obj.set_toughness(Some(2));
             obj.replacement_definitions.push(repl);
         }
 
@@ -14304,7 +15382,7 @@ mod tests {
             "watcher trigger must not fire before the counter choice (deferred entry)"
         );
         assert!(
-            state.objects[&denry].counters.is_empty(),
+            state.objects[&denry].counters(Reader::Outside).is_empty(),
             "no counter is present before the choice is made"
         );
         state.waiting_for = waiting.unwrap();
@@ -14329,7 +15407,7 @@ mod tests {
 
         // index 1 → first strike: exactly one first strike counter, nothing else.
         let (state, denry) = drive_denry_choice(1);
-        let counters = &state.objects[&denry].counters;
+        let counters = state.objects[&denry].counters(Reader::Outside);
         assert_eq!(
             counters.get(&CounterType::Keyword(KeywordKind::FirstStrike)),
             Some(&1),
@@ -14360,7 +15438,7 @@ mod tests {
 
         // index 0 → +1/+1: different counter, proving a real choice.
         let (state0, denry0) = drive_denry_choice(0);
-        let counters0 = &state0.objects[&denry0].counters;
+        let counters0 = state0.objects[&denry0].counters(Reader::Outside);
         assert_eq!(
             counters0.get(&CounterType::Plus1Plus1),
             Some(&1),
@@ -15228,7 +16306,7 @@ mod tests {
                 runner.state().waiting_for
             );
             let counters = runner.state().objects[&source_id]
-                .counters
+                .counters(Reader::Outside)
                 .get(&CounterType::Plus1Plus1)
                 .copied()
                 .unwrap_or(0);
@@ -15348,10 +16426,10 @@ mod entry_continuation_release_tests {
         obj.controller = controller;
         obj.card_types.core_types.push(CoreType::Creature);
         obj.base_card_types = obj.card_types.clone();
-        obj.power = Some(1);
-        obj.toughness = Some(1);
-        obj.base_power = Some(1);
-        obj.base_toughness = Some(1);
+        obj.set_power(Some(1));
+        obj.set_toughness(Some(1));
+        obj.set_copiable_base_power(Some(1));
+        obj.set_copiable_base_toughness(Some(1));
         let mut events = Vec::new();
         record_and_emit_entry_from_no_zone(state, id, &mut events).expect("entered");
         let entry = events
