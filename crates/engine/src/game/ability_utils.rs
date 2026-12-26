@@ -10348,7 +10348,7 @@ fn per_player_fanout_players(state: &GameState, ability: &ResolvedAbility) -> Ve
         .collect()
 }
 
-/// CR 115.1 + CR 122.1f: whether `player` holds a seat in the fanout population.
+/// CR 115.1 + CR 122.1: whether `player` holds a seat in the fanout population.
 /// A player-attribute population ("opponent who has three or more poison
 /// counters") is read through the single player-scope authority.
 fn fanout_seat_in_population(

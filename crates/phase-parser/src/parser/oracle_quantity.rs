@@ -1728,7 +1728,7 @@ fn parse_for_each_opponent_player_attribute_clause(clause: &str) -> Option<Quant
             map(parse_battlefield_entries_attr_clause, |(a, n)| {
                 (a, Comparator::GE, QuantityExpr::Fixed { value: n })
             }),
-            // CR 122.1f: "opponent who has / with N or more poison counters"
+            // CR 122.1 + CR 122.1f: "opponent who has / with N or more <kind> counters"
             // (Geth's Summons, Wurmquake) — the whole player-counter kind class.
             map(parse_player_counter_attr_clause, |(a, n)| {
                 (a, Comparator::GE, QuantityExpr::Fixed { value: n })
