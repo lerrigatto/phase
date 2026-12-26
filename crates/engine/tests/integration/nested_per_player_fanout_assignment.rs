@@ -25,6 +25,7 @@
 //! Tasha's draw, exile and loyalty, which are separate parsed steps. No page
 //! counter and no damage is asserted.
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::types::ability::TargetRef;
 use engine::types::actions::GameAction;
@@ -203,7 +204,10 @@ fn tasha_plus_one_announces_the_opponent_seat_and_exiles_its_instant() {
     assert_eq!(state.objects[&board.p1_instant].zone, Zone::Exile);
     assert_eq!(state.objects[&board.my_instant].zone, Zone::Graveyard);
     assert_eq!(state.players[P0.0 as usize].hand.len(), hand_before + 1);
-    assert_eq!(state.objects[&board.tasha].loyalty, Some(5));
+    assert_eq!(
+        state.objects[&board.tasha].loyalty(Reader::Outside),
+        Some(5)
+    );
     assert!(state.stack.is_empty());
 }
 

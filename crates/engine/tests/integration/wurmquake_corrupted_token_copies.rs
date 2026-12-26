@@ -13,6 +13,7 @@
 //! Ruling: the remaining tokens enter at the same time. Ruling: with flashback
 //! the mana spent is ten, so every Wurm is 10/10 (CR 702.34a).
 
+use engine::game::object_reads::Reader;
 use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::actions::GameAction;
@@ -122,7 +123,10 @@ fn assert_wurms(state: &GameState, count: usize, size: i32) {
     for id in wurms {
         let obj = &state.objects[&id];
         assert_eq!(obj.controller, P0);
-        assert_eq!((obj.power, obj.toughness), (Some(size), Some(size)));
+        assert_eq!(
+            (obj.power(Reader::Outside), obj.toughness(Reader::Outside)),
+            (Some(size), Some(size))
+        );
         assert!(
             obj.keywords.contains(&Keyword::Trample),
             "{:?}",
