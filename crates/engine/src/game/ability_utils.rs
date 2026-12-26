@@ -10294,9 +10294,9 @@ pub(crate) fn per_player_target_fanout_population(
     }
 
     // Shape B preserves the legacy opponent-only repeat with an implicit controller.
-    // CR 601.2c + CR 122.1f: an opponent population narrowed by a player attribute
-    // ("for each opponent who has three or more poison counters as you cast this
-    // spell" — Geth's Summons) is read as the targets are announced.
+    // CR 601.2c: an opponent population narrowed by a player attribute (e.g. poison
+    // counters, CR 122.1f: "for each opponent who has three or more poison counters
+    // as you cast this spell" — Geth's Summons) is read as the targets are announced.
     match (controller, maximum, ability.repeat_for.as_ref()) {
         (
             None | Some(ControllerRef::You),
@@ -10349,7 +10349,7 @@ fn per_player_fanout_players(state: &GameState, ability: &ResolvedAbility) -> Ve
         .collect()
 }
 
-/// CR 115.1 + CR 122.1: whether `player` holds a seat in the fanout population.
+/// CR 115.1: whether `player` holds a seat in the fanout population.
 /// A player-attribute population ("opponent who has three or more poison
 /// counters") is read through the single player-scope authority.
 fn fanout_seat_in_population(
