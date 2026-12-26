@@ -4870,7 +4870,8 @@ fn match_create_that_token_and_members(effect: &Effect) -> Option<Vec<TokenCreat
 /// "[you] create [another | an additional] <N> of those tokens" (optionally with a
 /// trailing modifier like "that are tapped and attacking" or "instead"). Returns
 /// the parsed count. "another one of those tokens" (Wurmquake) and "an additional
-/// one of those tokens" name one more token with the antecedent's characteristics.
+/// one of those tokens" (Flourishing Forces) name one more token with the
+/// antecedent's characteristics.
 pub(super) fn match_create_of_those_tokens(effect: &Effect) -> Option<QuantityExpr> {
     // The discriminator is the `tag("create ")` + count/anaphor parse below, read off the
     // recorded description; the gap's name is the parser's verdict on which sub-grammar
@@ -18347,7 +18348,8 @@ mod tests {
 
     /// CR 111.1 + CR 608.2c: "[you] create another / an additional one of those
     /// tokens" names one more token with the antecedent's characteristics
-    /// (Wurmquake); an "another" without the anaphor is not claimed.
+    /// (Wurmquake; "an additional one of those tokens" is Flourishing Forces'
+    /// wording); an "another" without the anaphor is not claimed.
     #[test]
     fn match_create_of_those_tokens_reads_another_and_an_additional() {
         for description in [
@@ -18362,6 +18364,8 @@ mod tests {
                 "{description}"
             );
         }
+        // Synthetic negative: no printed card says a bare "create another token";
+        // the nearest printed clause is Wurmquake's "another one of those tokens".
         let not_anaphor = Effect::unimplemented("create", "create another token");
         assert_eq!(match_create_of_those_tokens(&not_anaphor), None);
     }

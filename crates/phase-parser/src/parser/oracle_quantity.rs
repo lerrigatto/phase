@@ -6885,6 +6885,8 @@ mod tests {
             parse_for_each_clause("opponent who has three or more poison counters"),
             Some(expected)
         );
+        // Synthetic negative: no printed card counts opponents "with N or more
+        // cards in library"; the nearest printed clause is Wurmquake's poison count.
         assert_eq!(
             parse_for_each_clause("opponent with three or more cards in library"),
             None
@@ -6892,7 +6894,10 @@ mod tests {
     }
 
     // CR 122.1: the "with" wording cascades into the "the number of …"
-    // population predicate for every player-counter kind.
+    // population predicate for every player-counter kind. Synthetic text: no
+    // printed card counts opponents "with N or more rad counters"; the nearest
+    // printed cards are Wurmquake ("with") and Glissa's Retriever ("the number
+    // of opponents who have three or more poison counters").
     #[test]
     fn parse_quantity_ref_opponents_with_n_rad_counters() {
         use crate::types::player::PlayerCounterKind;
