@@ -3419,7 +3419,14 @@ fn contextual_batched_trigger_event(
     trig_def: &TriggerDefinition,
     source_context: &TriggerSourceContext,
 ) -> Option<GameEvent> {
-    if super::trigger_matchers::is_whole_step_player_combat_damage(trig_def) {
+    // CR 603.2c + CR 608.2c: a controller-batched "one or more ... deal damage"
+    // firing keeps only the damage that matched its own source filter. A combat
+    // damage step's per-player record (CR 510.2) can also hold damage from
+    // sources the filter rejects: an opponent's creature that hit a player your
+    // creature's damage was redirected to (CR 614.9), for example.
+    if trig_def.mode == TriggerMode::DamageDoneOnceByController
+        || super::trigger_matchers::is_whole_step_player_combat_damage(trig_def)
+    {
         return super::trigger_matchers::matching_damage_done_once_by_controller_event(
             event,
             trig_def,
@@ -22636,18 +22643,12 @@ fn quantity_ref_binding_diverges(qty: &QuantityRef, reader: BindingReader) -> bo
             // from an unrelated discover — a resolution-published ledger.
             BindingReader::HypotheticalResolution(_) => true,
         },
-        // CR 115.1 + CR 109.4: the controller of the node's first object target
-        // (`ability_utils::parent_target_controller`), and the mana value of
-        // its first object target matching `filter`.
-        QuantityRef::TargetControllerCounter { .. } => match reader {
-            // The fire-time resolver is handed `targets = &[]`.
-            BindingReader::DelayedTriggerFireTime => true,
-            // CR 106.7 + CR 608.2c: decidable once an earlier instruction handed
-            // the node its objects.
-            BindingReader::HypotheticalResolution(bindings) => {
-                bindings.targets == HypotheticalTargets::Unchosen
-            }
-        },
+        // CR 115.1 + CR 109.4: the player its scope names; a parent-target
+        // scope reads the controller of the node's first object target
+        // (`ability_utils::parent_target_controller`).
+        QuantityRef::SinglePlayerCounter { player, .. } => player_scope_unbound(player, reader),
+        // CR 115.1: the mana value of the node's first object target matching
+        // `filter`.
         QuantityRef::TargetObjectManaValue { filter } => match reader {
             BindingReader::DelayedTriggerFireTime => true,
             BindingReader::HypotheticalResolution(bindings) => {
@@ -40891,10 +40892,13 @@ pub mod tests {
                 )),
             ),
             (
-                "TargetControllerCounter",
+                "SinglePlayerCounter",
                 Axis::Targets,
-                quantity_leaf(QuantityRef::TargetControllerCounter {
+                quantity_leaf(QuantityRef::SinglePlayerCounter {
                     kind: PlayerCounterKind::Poison,
+                    player: PlayerScope::ParentObjectTarget {
+                        possession: crate::types::ability::PossessionAxis::Controller,
+                    },
                 }),
             ),
             (
