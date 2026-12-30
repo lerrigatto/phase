@@ -1,0 +1,48 @@
+# Compiles our pinned phase.rs fork commit for Apple Silicon, on a free Linux runner
+# (MTG-50): GitHub's macOS arm64 runners often have no free machine, so zig cross-compiles.
+# spike/phase-rs/ci-build.sh commits this file on top of the pinned commit, on a branch
+# ci/engine/<sha> of the public fork, so HEAD^ is the commit to build.
+name: Engine build
+on:
+  push:
+    branches: ['ci/engine/**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 100 # ~40 on a good day
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - run: git checkout -q --detach HEAD^
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache: false
+          rustflags: ''
+          target: aarch64-apple-darwin
+      - run: pip install --quiet cargo-zigbuild==0.25.1 ziglang==0.17.1
+      - name: Build
+        env:
+          CARGO_INCREMENTAL: '0'
+          TARGET: aarch64-apple-darwin
+        run: |
+          set -euo pipefail
+          cargo zigbuild --target "$TARGET" --profile server-release -p phase-ai --bin ai-commander
+          cargo zigbuild --target "$TARGET" --profile tool -p phase-engine --features cli --bin oracle-gen --bin coverage-report
+          [ -z "$(git status --porcelain)" ] || { git status --short; exit 1; }
+          mkdir out
+          cp "target/$TARGET"/{server-release/ai-commander,tool/oracle-gen,tool/coverage-report} out/
+          git rev-parse HEAD > out/commit
+          (cd out && shasum -a 256 ai-commander oracle-gen coverage-report commit > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
