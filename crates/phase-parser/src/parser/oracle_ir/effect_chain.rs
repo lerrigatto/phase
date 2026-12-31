@@ -1122,7 +1122,8 @@ pub(crate) struct ClauseIr {
     pub(crate) head_window: Option<Duration>,
     /// CR 406.3 + CR 701.24a: whether this clause's head exile moves its cards into
     /// a face-down pile ("exile all creature cards from target player's graveyard in
-    /// a face-down pile"). Derived once at [`ClauseDraft::push`] from the clause's
+    /// a face-down pile"), or, for an exile from a hand, face down ("exile any number
+    /// of cards from your hand face down"). Derived once at [`ClauseDraft::push`] from the clause's
     /// printed text (`conceal_face_down_exile_pile`), which also conceals the
     /// instruction's further list slots on `parsed.sub_ability`; assembly stamps it
     /// onto the head definition's `face_down_in_exile`.
@@ -2289,19 +2290,51 @@ fn parse_face_down_pile_tail(input: &str) -> OracleResult<'_, ()> {
     .parse(input)
 }
 
+/// CR 406.3: the clause-final "face down" modifier of an exile from a hand
+/// ("Exile any number of cards from your hand face down.").
+fn parse_face_down_tail(input: &str) -> OracleResult<'_, ()> {
+    value((), all_consuming((tag("face down"), opt(tag("."))))).parse(input)
+}
+
+/// CR 406.3: whether the clause's head instruction exiles cards from a hand —
+/// the only head the plain clause-final "face down" modifier conceals. A hand
+/// card was seen by its owner alone (CR 402.3), so exiling it face down keeps
+/// it hidden from every player unless an instruction allows a look.
+fn exiles_from_hand(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::ChangeZone {
+            origin: Some(Zone::Hand),
+            destination: Zone::Exile,
+            ..
+        } | Effect::ChangeZoneAll {
+            origin: Some(Zone::Hand),
+            destination: Zone::Exile,
+            ..
+        }
+    )
+}
+
 /// CR 406.3 + CR 608.2c: a clause printing "exile … in a face-down pile" exiles
 /// every card its instruction names face down — the head and each further list
 /// slot of the same instruction ("exile it and the top card of your library in a
-/// face-down pile", Jeskai Infiltrator). Conceals the list slots on
-/// `parsed.sub_ability` in place and returns the head exile's concealment, which
-/// assembly stamps onto the head definition. A clause whose head is not an exile
-/// is left untouched, so a pile phrase on another verb never conceals a move.
+/// face-down pile", Jeskai Infiltrator). A clause whose head exiles cards from a
+/// hand with a clause-final "face down" ("Exile any number of cards from your
+/// hand face down", Scroll Rack) conceals the same way. Conceals the list slots
+/// on `parsed.sub_ability` in place and returns the head exile's concealment,
+/// which assembly stamps onto the head definition. A clause whose head is not an
+/// exile is left untouched, so a pile phrase on another verb never conceals a
+/// move.
 fn conceal_face_down_exile_pile(
     source_text: &str,
     parsed: &mut ParsedEffectClause,
 ) -> ExileConcealment {
     let lower = source_text.trim().to_ascii_lowercase();
-    if scan_at_word_boundaries(&lower, parse_face_down_pile_tail).is_none() {
+    let pile = scan_at_word_boundaries(&lower, parse_face_down_pile_tail).is_some();
+    let hand_face_down = !pile
+        && exiles_from_hand(&parsed.effect)
+        && scan_at_word_boundaries(&lower, parse_face_down_tail).is_some();
+    if !(pile || hand_face_down) {
         return ExileConcealment::Public;
     }
     let Some(head) = conceal_exile_slot(&mut parsed.effect) else {

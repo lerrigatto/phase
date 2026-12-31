@@ -17,10 +17,17 @@
 //! is `TargetFilter::ParentTarget`, inherited from the `Dig` continuation — or
 //! the just-published set sentinel after a look-then-exile-all `ExileTop`
 //! rewrite, which publishes a set but binds no targets.
+//!
+//! An instruction to look at the source's face-down exiled cards ("Then look at
+//! the exiled cards", Scroll Rack) resolves here too, with target
+//! `TargetFilter::ExiledBySource` and grantee `AbilityController`: it reads the
+//! source's linked pile at resolution and latches the controller's CR 406.3 look
+//! on each card. The cards are already face down, so turning them face down is a
+//! no-op.
 
 use crate::game::effects::grant_permission;
 use crate::game::targeting::resolved_object_ids_for_filter;
-use crate::types::ability::{Effect, EffectError, EffectKind, ResolvedAbility};
+use crate::types::ability::{Effect, EffectError, EffectKind, ResolvedAbility, TargetFilter};
 use crate::types::events::GameEvent;
 use crate::types::game_state::{GameState, LookGrant};
 use crate::types::zones::Zone;
@@ -36,7 +43,16 @@ pub fn resolve(
         return Err(EffectError::MissingParam("HideawayConceal".to_string()));
     };
 
-    for obj_id in resolved_object_ids_for_filter(state, ability, target) {
+    // CR 607.2a + CR 406.6: "the exiled cards" is the source's linked pile (live
+    // links of the acting incarnation, else its linked-exile LKI, CR 113.7a),
+    // never an announced target.
+    let exiled = match target {
+        TargetFilter::ExiledBySource => {
+            super::put_on_top::cards_exiled_with_source_now(state, ability.source_id)
+        }
+        other => resolved_object_ids_for_filter(state, ability, other),
+    };
+    for obj_id in exiled {
         // CR 406.3: only a card actually in exile (placed there by the preceding
         // Dig) is concealed; guard against a card that left exile via a
         // replacement before this step resolves. A single mutable lookup serves

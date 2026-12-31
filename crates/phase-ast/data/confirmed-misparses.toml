@@ -1453,7 +1453,6 @@ face = [
   { key = "scrap welder", class = "dropped_qualifier", clauses = ["{T}, Sacrifice an artifact with mana value X: Return target artifact card with mana value less than X from your graveyard to the battlefield."] },
   { key = "scrapper champion", class = "wrong_object", clauses = ["Whenever this creature attacks, you may pay {E}{E}. If you do, put a +1/+1 counter on it."] },
   { key = "screaming swarm", class = "wrong_zone", clauses = ["{2}{U}: Put this card from your graveyard into your library second from the top."] },
-  { key = "scroll rack", class = "missing_effect", clauses = ["{1}, {T}: Exile any number of cards from your hand face down."] },
   { key = "scuttlemutt", class = "wrong_count", clauses = ["{T}: Target creature becomes the color or colors of your choice until end of turn."] },
   { key = "seal of the guildpact", class = "wrong_count", clauses = ["Each spell you cast costs {1} less to cast for each of the chosen colors it is."] },
   { key = "sealed fate", class = "wrong_object", clauses = ["Exile one of those cards", "and put the rest back on top of that player's library in any order."] },

@@ -5735,7 +5735,7 @@ pub(super) fn parse_hand_reveal_ast(
     lower: &str,
     ctx: &mut ParseContext,
 ) -> Option<HandRevealImperativeAst> {
-    // CR 406.6: Private look at source-linked exile (Scroll Rack) — no "hand" in phrase.
+    // CR 406.3 + CR 701.20e: look at the source-linked face-down exile (Scroll Rack)
     if let Some((_, after_look_at)) =
         nom_on_lower(text, lower, |input| value((), tag("look at ")).parse(input))
     {
@@ -6199,6 +6199,17 @@ fn parse_hand_reveal_target_and_card_filter(
 
 pub(super) fn lower_hand_reveal_ast(ast: HandRevealImperativeAst) -> Effect {
     match ast {
+        // CR 406.3 + CR 701.20e: looking at the source's face-down exile pile is a
+        // look permission on those exiled cards (latched until they leave exile),
+        // not a look at a player's hand.
+        HandRevealImperativeAst::LookAt {
+            target: TargetFilter::ExiledBySource,
+            count: None,
+            random: false,
+        } => Effect::HideawayConceal {
+            target: TargetFilter::ExiledBySource,
+            grantee: Some(crate::types::ability::PermissionGrantee::AbilityController),
+        },
         HandRevealImperativeAst::LookAt {
             target,
             count,

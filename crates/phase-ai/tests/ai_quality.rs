@@ -13,8 +13,8 @@ use engine::game::scenario::{GameRunner, GameScenario, P0, P1};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::types::ability::TargetRef;
 use engine::types::ability::{
-    AbilityDefinition, AbilityKind, ControllerRef, Effect, QuantityExpr, QuantityRef, TargetFilter,
-    TypedFilter,
+    AbilityDefinition, AbilityKind, ControllerRef, Effect, EffectKind, QuantityExpr, QuantityRef,
+    TargetFilter, TypedFilter,
 };
 use engine::types::actions::{GameAction, UnlessCostBranch};
 use engine::types::card::CardFace;
@@ -3896,4 +3896,155 @@ fn ai_whose_loss_is_due_repeats_forbidden_ritual_only_when_the_opponent_cannot_a
             );
         }
     }
+}
+
+/// Upper bound on the actions `ai_answers_every_scroll_rack_prompt` submits per difficulty.
+const SCROLL_RACK_STEP_BUDGET: usize = 60;
+
+/// CR 401.4 + CR 406.3: Scroll Rack ("{1}, {T}: Exile any number of cards from your hand face
+/// down. Put that many cards from the top of your library into your hand. Then look at the exiled
+/// cards and put them on top of your library in any order."). The test exiles all three hand cards
+/// itself, because the AI may legitimately exile fewer, and hands every later prompt to the AI.
+/// At every difficulty the AI answers the owner's arrangement prompt with an order of exactly the
+/// exiled cards, and that order is the library's new top.
+#[test]
+fn ai_answers_every_scroll_rack_prompt() {
+    let db = &engine::database::CardDatabase::from_integration_fixture_cached()
+        .expect("integration fixture should load");
+    for difficulty in EVERY_DIFFICULTY {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let rack = scenario.add_real_card(P0, "Scroll Rack", Zone::Battlefield, db);
+        let hand: Vec<ObjectId> = (0..3)
+            .map(|i| scenario.add_card_to_hand(P0, &format!("Hand {i}")))
+            .collect();
+        // Each call puts the card on top, so add the bottom card first.
+        let library: Vec<ObjectId> = (0..3)
+            .rev()
+            .map(|i| scenario.add_card_to_library_top(P0, &format!("Library {i}")))
+            .collect();
+        scenario.with_mana_pool(
+            P0,
+            vec![ManaUnit::new(
+                ManaType::Colorless,
+                ObjectId(0),
+                false,
+                vec![],
+            )],
+        );
+        let mut runner = scenario.build();
+        runner
+            .act(GameAction::ActivateAbility {
+                source_id: rack,
+                ability_index: 0,
+                payment_mode: CastPaymentMode::Auto,
+            })
+            .expect("activate Scroll Rack");
+
+        let config = create_config(difficulty, Platform::Native);
+        let mut rng = SmallRng::seed_from_u64(42);
+        let mut hand_prompt_opened = false;
+        let mut arrangement_answers: Vec<Vec<ObjectId>> = Vec::new();
+        let mut settled = false;
+        for _ in 0..SCROLL_RACK_STEP_BUDGET {
+            let waiting_for = runner.state().waiting_for.clone();
+            let at_rest = runner.state().stack.is_empty()
+                && matches!(waiting_for, WaitingFor::Priority { .. });
+            if at_rest || (!hand_prompt_opened && is_scroll_rack_arrangement(&waiting_for)) {
+                assert!(
+                    hand_prompt_opened,
+                    "hand-exile prompt never opened at {waiting_for:?}"
+                );
+                settled = true;
+                break;
+            }
+            let action = match &waiting_for {
+                WaitingFor::EffectZoneChoice {
+                    player: P0,
+                    zone: Zone::Hand,
+                    destination: Some(Zone::Exile),
+                    ..
+                } if !hand_prompt_opened => {
+                    hand_prompt_opened = true;
+                    GameAction::SelectCards {
+                        cards: hand.clone(),
+                    }
+                }
+                WaitingFor::ManaPayment { .. } if !hand_prompt_opened => GameAction::PassPriority,
+                _ => {
+                    let player = waiting_for
+                        .acting_player()
+                        .unwrap_or_else(|| panic!("no acting player at {waiting_for:?}"));
+                    choose_action(runner.state(), player, &config, &mut rng).unwrap_or_else(|| {
+                        panic!("{difficulty:?}: the AI returned no action at {waiting_for:?}")
+                    })
+                }
+            };
+            if is_scroll_rack_arrangement(&waiting_for) {
+                let GameAction::SelectCards { cards } = &action else {
+                    panic!("{difficulty:?}: the AI answered the arrangement with {action:?}");
+                };
+                arrangement_answers.push(cards.clone());
+            }
+            runner.act(action.clone()).unwrap_or_else(|error| {
+                panic!("{difficulty:?}: {action:?} was rejected at {waiting_for:?}: {error:?}")
+            });
+        }
+        assert!(
+            settled,
+            "step budget exhausted for {difficulty:?} at {:?}",
+            runner.state().waiting_for
+        );
+
+        let Some(answer) = arrangement_answers.last() else {
+            panic!("{difficulty:?}: AI never answered the Scroll Rack arrangement prompt");
+        };
+        fn sorted(ids: &[ObjectId]) -> Vec<ObjectId> {
+            let mut ids = ids.to_vec();
+            ids.sort();
+            ids
+        }
+        for recorded in &arrangement_answers {
+            assert_eq!(
+                sorted(recorded),
+                sorted(&hand),
+                "{difficulty:?}: the AI orders exactly the exiled cards"
+            );
+        }
+        let state = runner.state();
+        assert!(state.stack.is_empty(), "{difficulty:?}");
+        assert_eq!(
+            state.waiting_for,
+            WaitingFor::Priority { player: P0 },
+            "{difficulty:?}"
+        );
+        let top: Vec<ObjectId> = state.players[0].library.iter().take(3).copied().collect();
+        assert_eq!(
+            &top, answer,
+            "{difficulty:?}: the library top follows the AI's order"
+        );
+        let new_hand: Vec<ObjectId> = state.players[0].hand.iter().copied().collect();
+        assert_eq!(
+            sorted(&new_hand),
+            sorted(&library),
+            "{difficulty:?}: the hand holds the three original library cards"
+        );
+        assert!(
+            hand.iter()
+                .all(|card| state.objects[card].zone != Zone::Exile),
+            "{difficulty:?}: no exiled card is left in exile"
+        );
+    }
+}
+
+/// CR 401.4: the owner's prompt ordering the cards Scroll Rack puts on top of their library.
+fn is_scroll_rack_arrangement(waiting_for: &WaitingFor) -> bool {
+    matches!(
+        waiting_for,
+        WaitingFor::EffectZoneChoice {
+            effect_kind: EffectKind::PutAtLibraryPosition,
+            library_position: Some(_),
+            ..
+        }
+    )
 }

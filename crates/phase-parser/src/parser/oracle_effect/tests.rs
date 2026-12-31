@@ -56333,60 +56333,183 @@ fn scroll_rack_activated_effect_chain() {
             "Exile any number of cards from your hand face down. Put that many cards from the top of your library into your hand. Then look at the exiled cards and put them on top of your library in any order.",
             AbilityKind::Activated,
         );
+    // CR 406.3: the head exile is face down.
+    assert_eq!(
+        chain.face_down_in_exile,
+        crate::types::ability::ExileConcealment::FaceDown,
+        "Scroll Rack's hand exile lost its face-down concealment: {chain:?}"
+    );
     let mut current = Some(&chain);
     let mut effects = Vec::new();
     while let Some(def) = current {
         effects.push(def.effect.as_ref().clone());
         current = def.sub_ability.as_deref();
     }
+    // CR 121.5: the cards are put into hand without being drawn; CR 406.3 +
+    // CR 701.20e: the look is a look permission on the exiled cards; CR 401.4:
+    // they are put on top in any order.
+    let [exile, put_into_hand, look, place] = effects.as_slice() else {
+        panic!("expected exile, put into hand, look and placement, got {effects:?}");
+    };
     assert!(
-        effects.iter().any(|e| {
+        matches!(
+            exile,
+            Effect::ChangeZone {
+                origin: Some(Zone::Hand),
+                destination: Zone::Exile,
+                ..
+            }
+        ),
+        "expected the hand exile, got {exile:?}"
+    );
+    assert!(
+        matches!(
+            put_into_hand,
+            Effect::Mill {
+                count: QuantityExpr::Ref {
+                    qty: QuantityRef::CardsExiledBySource { .. },
+                },
+                destination: Zone::Hand,
+                ..
+            }
+        ),
+        "expected top-library move to hand tied to CardsExiledBySource, got {put_into_hand:?}"
+    );
+    assert_eq!(
+        look,
+        &Effect::HideawayConceal {
+            target: TargetFilter::ExiledBySource,
+            grantee: Some(crate::types::ability::PermissionGrantee::AbilityController),
+        },
+        "expected the controller's look at the exiled cards"
+    );
+    assert!(
+        matches!(
+            place,
+            Effect::PutAtLibraryPosition {
+                target: TargetFilter::ExiledBySource,
+                position: crate::types::ability::LibraryPosition::Top,
+                ..
+            }
+        ),
+        "expected exiled cards put on library top, got {place:?}"
+    );
+}
+
+/// CR 406.3: a clause-final "face down" on an exile from a hand conceals the
+/// head exile; the same clause without it, or a face-down move to another zone,
+/// stays public.
+#[test]
+fn hand_face_down_exile_conceals_head_exile() {
+    use crate::types::ability::ExileConcealment;
+
+    // (text, expected concealment, head is ChangeZoneAll)
+    let exile_rows = [
+        (
+            "Exile any number of cards from your hand face down.",
+            ExileConcealment::FaceDown,
+            false,
+        ),
+        (
+            "Exile a card from your hand face down.",
+            ExileConcealment::FaceDown,
+            false,
+        ),
+        (
+            "You may exile a card from your hand face down.",
+            ExileConcealment::FaceDown,
+            false,
+        ),
+        (
+            "Exile all cards from your hand face down.",
+            ExileConcealment::FaceDown,
+            true,
+        ),
+        (
+            "You may exile all cards from your hand face down.",
+            ExileConcealment::FaceDown,
+            true,
+        ),
+        (
+            "Exile any number of cards from your hand.",
+            ExileConcealment::Public,
+            false,
+        ),
+        (
+            "Exile a card from your hand.",
+            ExileConcealment::Public,
+            false,
+        ),
+        (
+            "You may exile a card from your hand.",
+            ExileConcealment::Public,
+            false,
+        ),
+        (
+            "Exile all cards from your hand.",
+            ExileConcealment::Public,
+            true,
+        ),
+        (
+            "You may exile all cards from your hand.",
+            ExileConcealment::Public,
+            true,
+        ),
+    ];
+    for (text, expected, mass) in exile_rows {
+        let def = parse_effect_chain(text, AbilityKind::Spell);
+        // Reach guard: the head is the exile from a hand.
+        let head_is_hand_exile = if mass {
             matches!(
-                e,
-                Effect::Mill {
-                    count: QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource { .. },
-                    },
-                    destination: Zone::Hand,
+                &*def.effect,
+                Effect::ChangeZoneAll {
+                    origin: Some(Zone::Hand),
+                    destination: Zone::Exile,
                     ..
                 }
             )
-        }),
-        "expected top-library move to hand tied to CardsExiledBySource, got {effects:?}"
-    );
-    assert!(
-        !effects.iter().any(|e| matches!(e, Effect::Draw { .. })),
-        "CR 121.5: Scroll Rack puts cards into hand without drawing them"
-    );
-    assert!(
-        effects.iter().any(|e| {
+        } else {
             matches!(
-                e,
-                Effect::PutAtLibraryPosition {
-                    target: TargetFilter::ExiledBySource,
+                &*def.effect,
+                Effect::ChangeZone {
+                    origin: Some(Zone::Hand),
+                    destination: Zone::Exile,
                     ..
                 }
             )
-        }),
-        "expected exiled cards put on library top, got {effects:?}"
+        };
+        assert!(
+            head_is_hand_exile,
+            "{text}: expected a hand exile head, got {:?}",
+            def.effect
+        );
+        assert_eq!(
+            def.face_down_in_exile, expected,
+            "{text}: hand exile lost its face-down concealment: {:?}",
+            def.face_down_in_exile
+        );
+    }
+
+    let onto_battlefield = parse_effect_chain(
+        "Put a card from your hand onto the battlefield face down.",
+        AbilityKind::Spell,
     );
     assert!(
-        effects.iter().any(|e| {
-            matches!(
-                e,
-                Effect::RevealHand {
-                    target: TargetFilter::ExiledBySource,
-                    ..
-                }
-            )
-        }),
-        "expected private look at exiled cards, got {effects:?}"
+        matches!(
+            &*onto_battlefield.effect,
+            Effect::ChangeZone {
+                origin: Some(Zone::Hand),
+                destination: Zone::Battlefield,
+                ..
+            }
+        ),
+        "reach guard: expected a hand-to-battlefield move, got {:?}",
+        onto_battlefield.effect
     );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::Unimplemented { .. })),
-        "chain must not contain Unimplemented effects"
+    assert_eq!(
+        onto_battlefield.face_down_in_exile,
+        ExileConcealment::Public,
+        "a face-down battlefield entry is not an exile concealment"
     );
 }
 

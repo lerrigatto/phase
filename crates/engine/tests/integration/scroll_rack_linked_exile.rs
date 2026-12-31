@@ -11,6 +11,8 @@
 //! own instruction exiled, which it finds in the same resolution.
 
 use engine::game::scenario::{GameScenario, P0};
+use engine::game::visibility::filter_state_for_viewer;
+use engine::types::ability::EffectKind;
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
 use engine::types::game_state::CastPaymentMode;
@@ -28,8 +30,9 @@ const GHOSTLY_FLICKER: &str = "Exile two target artifacts, creatures, and/or lan
      then return those cards to the battlefield under your control.";
 
 /// CR 113.7a + CR 607.2a: Rack's ability resolves after Ghostly Flicker
-/// returned Rack. It exiles both hand cards, draws two, and puts the two exiled
-/// cards back on top of the library.
+/// returned Rack. It exiles both hand cards, puts the top two library cards into
+/// hand, lets its controller look at the two exiled cards, and puts them back on
+/// top of the library in the order the owner chooses (CR 401.4).
 #[test]
 fn blinked_scroll_rack_still_returns_the_cards_it_exiled() {
     let mut scenario = GameScenario::new();
@@ -80,21 +83,78 @@ fn blinked_scroll_rack_still_returns_the_cards_it_exiled() {
     }
     assert_eq!(runner.state().stack.len(), 1, "Rack's ability waits");
 
-    let outcome = runner
-        .cast(flicker)
-        .target_objects(&[rack, land])
-        .effect_zone(&hand_cards)
-        .resolve();
+    let committed = runner.cast(flicker).target_objects(&[rack, land]).commit();
+    let mut events: Vec<GameEvent> = committed.events().to_vec();
+    drop(committed);
 
-    let state = outcome.state();
+    // Pass priority until Flicker and then Rack's ability resolve; answer
+    // Rack's hand-exile prompt and stop at its arrangement prompt.
+    let mut exiled_from_hand = false;
+    let mut arranging = false;
+    for _ in 0..32 {
+        let action = match &runner.state().waiting_for {
+            WaitingFor::Priority { .. } if !runner.state().stack.is_empty() => {
+                GameAction::PassPriority
+            }
+            WaitingFor::EffectZoneChoice {
+                player: P0,
+                zone: Zone::Hand,
+                effect_kind: EffectKind::ChangeZone,
+                ..
+            } if !exiled_from_hand => {
+                exiled_from_hand = true;
+                GameAction::SelectCards {
+                    cards: hand_cards.to_vec(),
+                }
+            }
+            WaitingFor::EffectZoneChoice {
+                player: P0,
+                effect_kind: EffectKind::PutAtLibraryPosition,
+                up_to: false,
+                count: 2,
+                min_count: 2,
+                ..
+            } if exiled_from_hand => {
+                arranging = true;
+                break;
+            }
+            other => panic!("unexpected prompt before Rack's arrangement: {other:?}"),
+        };
+        let result = runner
+            .act(action.clone())
+            .unwrap_or_else(|error| panic!("{action:?} was rejected: {error:?}"));
+        events.extend(result.events);
+    }
+    assert!(arranging, "arrangement prompt never opened");
+
+    // CR 406.3 + CR 701.20e: the controller looks at the cards it exiled, even
+    // after Rack came back as a new object (CR 400.7).
+    let p0_view = filter_state_for_viewer(runner.state(), P0);
+    for (card, name) in hand_cards.iter().zip(["Hand One", "Hand Two"]) {
+        assert_eq!(
+            p0_view.objects[card].name, name,
+            "the controller sees the exiled card {card:?} it is ordering"
+        );
+    }
+    // CR 401.4: the owner orders them; the answer is top to bottom.
+    let order = vec![hand_cards[1], hand_cards[0]];
+    let result = runner
+        .act(GameAction::SelectCards {
+            cards: order.clone(),
+        })
+        .expect("the arrangement is accepted");
+    events.extend(result.events);
+
+    let state = runner.state();
     assert!(state.stack.is_empty(), "Rack's ability resolved");
+    assert_eq!(state.waiting_for, WaitingFor::Priority { player: P0 });
     assert_ne!(
         state.objects[&rack].incarnation, incarnation_before,
         "reach-guard: Rack came back as a new object before its ability resolved"
     );
     for card in hand_cards {
         assert!(
-            outcome.events().iter().any(|event| matches!(
+            events.iter().any(|event| matches!(
                 event,
                 GameEvent::ZoneChanged { object_id, from: Some(Zone::Hand), to: Zone::Exile, .. }
                     if *object_id == card
@@ -103,12 +163,10 @@ fn blinked_scroll_rack_still_returns_the_cards_it_exiled() {
         );
     }
     let top_two: Vec<ObjectId> = state.players[0].library.iter().take(2).copied().collect();
-    for card in hand_cards {
-        assert!(
-            top_two.contains(&card),
-            "the exiled card {card:?} is back on top of the library; top = {top_two:?}"
-        );
-    }
+    assert_eq!(
+        top_two, order,
+        "the exiled cards are back on top of the library in the chosen order"
+    );
     for card in &library[2..] {
         assert_eq!(
             state.objects[card].zone,
