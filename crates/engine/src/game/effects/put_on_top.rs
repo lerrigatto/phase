@@ -606,9 +606,15 @@ pub fn resolve(
     // is delivered below. A linked-exile pool is a resolution-time scan, not the
     // announcement. Resolution-time selections and ordered searches already
     // carry the chooser's own arrangement and never announce a target set.
-    if announced_target_set
-        && !target_filter.references_exiled_by_source()
-        && position_can_be_arranged
+    //
+    // CR 401.4: the owner arranges a linked-exile pile put into one non-bottom
+    // position (Scroll Rack's "in any order"); a linked-exile pile placed at
+    // Bottom keeps its required random order (their printed "in a random
+    // order": Jodah, the Unifier; Possibility Storm), handled above.
+    let references_linked_exile = target_filter.references_exiled_by_source();
+    if position_can_be_arranged
+        && ((announced_target_set && !references_linked_exile)
+            || (references_linked_exile && !matches!(position, LibraryPosition::Bottom)))
     {
         let owner_batches = super::change_zone::group_object_ids_by_owner_apnap(state, to_place);
         if owner_batches.iter().any(|(_, cards)| cards.len() >= 2) {

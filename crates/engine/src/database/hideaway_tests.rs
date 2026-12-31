@@ -10,7 +10,8 @@ use crate::game::filter_state_for_viewer;
 use crate::game::scenario::{GameRunner, GameScenario, P0, P1};
 use crate::game::zones::create_object;
 use crate::types::ability::{
-    CastingPermission, Effect, PermissionGrantee, ResolvedAbility, TargetFilter, TargetRef,
+    CastingPermission, Effect, ExileConcealment, PermissionGrantee, ResolvedAbility, TargetFilter,
+    TargetRef,
 };
 use crate::types::actions::GameAction;
 use crate::types::card::CardFace;
@@ -164,6 +165,7 @@ fn hideaway_conceal_marks_face_down_and_links_to_source() {
         Effect::HideawayConceal {
             target: TargetFilter::ParentTarget,
             grantee: None,
+            face_down: ExileConcealment::FaceDown,
         },
         vec![crate::types::ability::TargetRef::Object(exiled)],
         source,
@@ -560,6 +562,7 @@ fn conceal_for_ability_controller(runner: &mut GameRunner, source: ObjectId, car
         Effect::HideawayConceal {
             target: TargetFilter::ParentTarget,
             grantee: Some(PermissionGrantee::AbilityController),
+            face_down: ExileConcealment::FaceDown,
         },
         vec![TargetRef::Object(card)],
         source,

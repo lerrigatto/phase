@@ -25,7 +25,8 @@ use engine::game::zones::create_object;
 use engine::parser::oracle::parse_oracle_text;
 use engine::types::ability::{
     CardPlayMode, CastingPermission, DamageKindFilter, Duration, Effect, EffectKind,
-    LibraryPosition, ManaSpendPermission, PermissionGrantee, QuantityExpr, TargetFilter, TargetRef,
+    ExileConcealment, LibraryPosition, ManaSpendPermission, PermissionGrantee, QuantityExpr,
+    TargetFilter, TargetRef,
 };
 use engine::types::actions::GameAction;
 use engine::types::events::GameEvent;
@@ -1075,6 +1076,7 @@ fn klaw_combat_trigger_parses_to_damage_done_exile_top_grant_shape() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { .. },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: ExileConcealment::FaceDown,
             }
         ),
         "the immediate sub-ability must be the HideawayConceal look grant; got {:?}",

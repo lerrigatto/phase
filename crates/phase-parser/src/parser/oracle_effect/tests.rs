@@ -28642,6 +28642,7 @@ fn gonti_night_minister_look_and_exile_face_down_fuses_to_exile_top() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { id },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             } if id == &TrackedSetId(0)
         ),
         "conceal binds the just-published set, got {:?}",
@@ -28758,6 +28759,7 @@ fn exile_then_play_from_exile_grant_binds_to_tracked_set() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { id },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             } if id == &TrackedSetId(0)
         ),
         "conceal binds the just-published set, got {:?}",
@@ -56333,60 +56335,184 @@ fn scroll_rack_activated_effect_chain() {
             "Exile any number of cards from your hand face down. Put that many cards from the top of your library into your hand. Then look at the exiled cards and put them on top of your library in any order.",
             AbilityKind::Activated,
         );
+    // CR 406.3: the head exile is face down.
+    assert_eq!(
+        chain.face_down_in_exile,
+        crate::types::ability::ExileConcealment::FaceDown,
+        "Scroll Rack's hand exile lost its face-down concealment: {chain:?}"
+    );
     let mut current = Some(&chain);
     let mut effects = Vec::new();
     while let Some(def) = current {
         effects.push(def.effect.as_ref().clone());
         current = def.sub_ability.as_deref();
     }
+    // CR 121.5: the cards are put into hand without being drawn; CR 406.3 +
+    // CR 701.20e: the look is a look permission on the exiled cards; CR 401.4:
+    // they are put on top in any order.
+    let [exile, put_into_hand, look, place] = effects.as_slice() else {
+        panic!("expected exile, put into hand, look and placement, got {effects:?}");
+    };
     assert!(
-        effects.iter().any(|e| {
+        matches!(
+            exile,
+            Effect::ChangeZone {
+                origin: Some(Zone::Hand),
+                destination: Zone::Exile,
+                ..
+            }
+        ),
+        "expected the hand exile, got {exile:?}"
+    );
+    assert!(
+        matches!(
+            put_into_hand,
+            Effect::Mill {
+                count: QuantityExpr::Ref {
+                    qty: QuantityRef::CardsExiledBySource { .. },
+                },
+                destination: Zone::Hand,
+                ..
+            }
+        ),
+        "expected top-library move to hand tied to CardsExiledBySource, got {put_into_hand:?}"
+    );
+    assert_eq!(
+        look,
+        &Effect::HideawayConceal {
+            target: TargetFilter::ExiledBySource,
+            grantee: Some(crate::types::ability::PermissionGrantee::AbilityController),
+            face_down: crate::types::ability::ExileConcealment::Public,
+        },
+        "expected the controller's look at the exiled cards, leaving their faces as they are"
+    );
+    assert!(
+        matches!(
+            place,
+            Effect::PutAtLibraryPosition {
+                target: TargetFilter::ExiledBySource,
+                position: crate::types::ability::LibraryPosition::Top,
+                ..
+            }
+        ),
+        "expected exiled cards put on library top, got {place:?}"
+    );
+}
+
+/// CR 406.3: a clause-final "face down" on an exile from a hand conceals the
+/// head exile; the same clause without it, or a face-down move to another zone,
+/// stays public.
+#[test]
+fn hand_face_down_exile_conceals_head_exile() {
+    use crate::types::ability::ExileConcealment;
+
+    // (text, expected concealment, head is ChangeZoneAll)
+    let exile_rows = [
+        (
+            "Exile any number of cards from your hand face down.",
+            ExileConcealment::FaceDown,
+            false,
+        ),
+        (
+            "Exile a card from your hand face down.",
+            ExileConcealment::FaceDown,
+            false,
+        ),
+        (
+            "You may exile a card from your hand face down.",
+            ExileConcealment::FaceDown,
+            false,
+        ),
+        (
+            "Exile all cards from your hand face down.",
+            ExileConcealment::FaceDown,
+            true,
+        ),
+        (
+            "You may exile all cards from your hand face down.",
+            ExileConcealment::FaceDown,
+            true,
+        ),
+        (
+            "Exile any number of cards from your hand.",
+            ExileConcealment::Public,
+            false,
+        ),
+        (
+            "Exile a card from your hand.",
+            ExileConcealment::Public,
+            false,
+        ),
+        (
+            "You may exile a card from your hand.",
+            ExileConcealment::Public,
+            false,
+        ),
+        (
+            "Exile all cards from your hand.",
+            ExileConcealment::Public,
+            true,
+        ),
+        (
+            "You may exile all cards from your hand.",
+            ExileConcealment::Public,
+            true,
+        ),
+    ];
+    for (text, expected, mass) in exile_rows {
+        let def = parse_effect_chain(text, AbilityKind::Spell);
+        // Reach guard: the head is the exile from a hand.
+        let head_is_hand_exile = if mass {
             matches!(
-                e,
-                Effect::Mill {
-                    count: QuantityExpr::Ref {
-                        qty: QuantityRef::CardsExiledBySource { .. },
-                    },
-                    destination: Zone::Hand,
+                &*def.effect,
+                Effect::ChangeZoneAll {
+                    origin: Some(Zone::Hand),
+                    destination: Zone::Exile,
                     ..
                 }
             )
-        }),
-        "expected top-library move to hand tied to CardsExiledBySource, got {effects:?}"
-    );
-    assert!(
-        !effects.iter().any(|e| matches!(e, Effect::Draw { .. })),
-        "CR 121.5: Scroll Rack puts cards into hand without drawing them"
-    );
-    assert!(
-        effects.iter().any(|e| {
+        } else {
             matches!(
-                e,
-                Effect::PutAtLibraryPosition {
-                    target: TargetFilter::ExiledBySource,
+                &*def.effect,
+                Effect::ChangeZone {
+                    origin: Some(Zone::Hand),
+                    destination: Zone::Exile,
                     ..
                 }
             )
-        }),
-        "expected exiled cards put on library top, got {effects:?}"
+        };
+        assert!(
+            head_is_hand_exile,
+            "{text}: expected a hand exile head, got {:?}",
+            def.effect
+        );
+        assert_eq!(
+            def.face_down_in_exile, expected,
+            "{text}: hand exile lost its face-down concealment: {:?}",
+            def.face_down_in_exile
+        );
+    }
+
+    let onto_battlefield = parse_effect_chain(
+        "Put a card from your hand onto the battlefield face down.",
+        AbilityKind::Spell,
     );
     assert!(
-        effects.iter().any(|e| {
-            matches!(
-                e,
-                Effect::RevealHand {
-                    target: TargetFilter::ExiledBySource,
-                    ..
-                }
-            )
-        }),
-        "expected private look at exiled cards, got {effects:?}"
+        matches!(
+            &*onto_battlefield.effect,
+            Effect::ChangeZone {
+                origin: Some(Zone::Hand),
+                destination: Zone::Battlefield,
+                ..
+            }
+        ),
+        "reach guard: expected a hand-to-battlefield move, got {:?}",
+        onto_battlefield.effect
     );
-    assert!(
-        !effects
-            .iter()
-            .any(|e| matches!(e, Effect::Unimplemented { .. })),
-        "chain must not contain Unimplemented effects"
+    assert_eq!(
+        onto_battlefield.face_down_in_exile,
+        ExileConcealment::Public,
+        "a face-down battlefield entry is not an exile concealment"
     );
 }
 
@@ -89493,7 +89619,7 @@ fn prop_has_chosen_color(p: &FilterProp) -> bool {
 /// "no" for every filter boxed inside a player filter. `OpponentDealtDamage`
 /// boxes a source `TargetFilter` (CR 120.9), `ControlsCount` and
 /// `TrackedSetPossessor` each carry one outright, and `AllExcept`,
-/// `OpponentExcept` and `AnyOf` recurse into `PlayerFilter` itself. Every
+/// `OpponentExcept`, `AnyOf` and `AllOf` recurse into `PlayerFilter` itself. Every
 /// other variant carries no nested filter.
 ///
 /// The `..` on `ControlsCount` is the quantity-field boundary
@@ -89505,7 +89631,9 @@ fn player_filter_has_chosen_color(pf: &PlayerFilter) -> bool {
             source.as_deref().is_some_and(filter_has_chosen_color)
         }
         PlayerFilter::AllExcept { exclude, .. } => player_filter_has_chosen_color(exclude),
-        PlayerFilter::AnyOf { filters } => filters.iter().any(player_filter_has_chosen_color),
+        PlayerFilter::AnyOf { filters } | PlayerFilter::AllOf { filters } => {
+            filters.iter().any(player_filter_has_chosen_color)
+        }
         PlayerFilter::ControlsCount { filter, .. } => filter_has_chosen_color(filter),
         PlayerFilter::TrackedSetPossessor { filter, .. } => filter_has_chosen_color(filter),
         PlayerFilter::Controller
@@ -89516,6 +89644,7 @@ fn player_filter_has_chosen_color(pf: &PlayerFilter) -> bool {
         | PlayerFilter::HasLostTheGame
         | PlayerFilter::OpponentAttacked { .. }
         | PlayerFilter::OpponentAttackingEnchantedPlayer
+        | PlayerFilter::BeingAttacked
         | PlayerFilter::All
         | PlayerFilter::HighestSpeed
         | PlayerFilter::ZoneChangedThisWay
@@ -115432,17 +115561,147 @@ fn counted_hand_reveal_shapes() {
         matches!(&single[0], Effect::ChooseFromZone { count: 1, .. }),
         "{single:?}"
     );
+}
 
-    let chooser = count_slot_effects(
-        "Target player reveals three cards from their hand and you choose one of them.",
+/// Every effect of `face`'s abilities and triggers, each chain in order.
+fn face_effects(face: &ParsedAbilities) -> Vec<&Effect> {
+    face.abilities
+        .iter()
+        .chain(
+            face.triggers
+                .iter()
+                .filter_map(|trigger| trigger.execute.as_deref()),
+        )
+        .flat_map(chain_nodes)
+        .map(|node| &*node.effect)
+        .collect()
+}
+
+/// SHAPE: the count revealed and the count chosen of `face`'s "reveals N cards from
+/// their hand, you choose M of them, that player discards" chain.
+fn counted_reveal_chain(face: &ParsedAbilities) -> (QuantityExpr, u32) {
+    let effects = face_effects(face);
+    assert!(!effects.iter().any(|effect| is_gap(effect)), "{effects:?}");
+    effects
+        .windows(3)
+        .find_map(|window| match window {
+            [Effect::RevealHand {
+                count: Some(count),
+                selection: CardSelectionMode::Chosen,
+                card_filter: TargetFilter::Any,
+                choice_optional: false,
+                reveal: true,
+                ..
+            }, Effect::ChooseFromZone {
+                count: chosen,
+                zone: Zone::Hand,
+                candidate_source: ZoneChoiceCandidateSource::Tracked,
+                filter: None,
+                up_to: false,
+                ..
+            }, Effect::DiscardCard {
+                target: TargetFilter::ParentTarget,
+                ..
+            }] => Some((count.clone(), *chosen)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no counted reveal, choice and discard in {effects:?}"))
+}
+
+/// CR 701.20a + CR 608.2c: "reveals N cards from their hand and you choose one
+/// of them. That player discards that card." is three instructions whether the
+/// choice is fused to the reveal, sits inside an "if you do", or is its own
+/// sentence, and the choice names the revealed cards still in the hand.
+#[test]
+fn counted_hand_reveal_choice_shapes() {
+    let blackmail = parse_named_face(
+        "Target player reveals three cards from their hand and you choose one of them. That player discards that card.",
+        "Blackmail",
+        &["Sorcery"],
     );
-    assert!(is_gap(&chooser[0]), "{chooser:?}");
-    assert!(
-        !chooser
-            .iter()
-            .any(|e| matches!(e, Effect::RevealHand { .. })),
-        "{chooser:?}"
+    assert_eq!(
+        counted_reveal_chain(&blackmail),
+        (QuantityExpr::Fixed { value: 3 }, 1)
     );
+
+    let hollow_specter = parse_oracle_text(
+        "Flying\nWhenever this creature deals combat damage to a player, you may pay {X}. If you do, that player reveals X cards from their hand and you choose one of them. That player discards that card.",
+        "Hollow Specter",
+        &["flying".to_string()],
+        &["Creature".to_string()],
+        &[],
+    );
+    assert_eq!(
+        counted_reveal_chain(&hollow_specter),
+        (
+            QuantityExpr::Ref {
+                qty: QuantityRef::Variable {
+                    name: "X".to_string()
+                }
+            },
+            1
+        )
+    );
+
+    let gated = hollow_specter.triggers[0]
+        .execute
+        .as_deref()
+        .into_iter()
+        .flat_map(chain_nodes)
+        .find(|node| matches!(&*node.effect, Effect::RevealHand { .. }))
+        .expect("Hollow Specter reveals");
+    assert_eq!(gated.condition, Some(AbilityCondition::effect_performed()));
+
+    let noggin_whack = parse_named_face(
+        "Prowl {1}{B} (You may cast this for its prowl cost if you dealt combat damage to a player this turn with a Rogue.)\nTarget player reveals three cards from their hand. You choose two of them. That player discards those cards.",
+        "Noggin Whack",
+        &["Kindred", "Sorcery"],
+    );
+    assert_eq!(
+        counted_reveal_chain(&noggin_whack),
+        (QuantityExpr::Fixed { value: 3 }, 2)
+    );
+}
+
+/// CR 608.2d: "You may choose one of those cards" is made by the reveal itself,
+/// which publishes no set, so the reading of these cards is unchanged.
+#[test]
+fn optional_choice_from_a_revealed_hand_does_not_read_a_revealed_set() {
+    for (name, ty, text) in [
+        (
+            "Thought Partition",
+            "Sorcery",
+            "Target opponent reveals all nonland cards in their hand. You may choose one of those cards. If you do, it perpetually becomes white and its mana cost perpetually becomes {5}.",
+        ),
+        (
+            "Juggernaut Peddler",
+            "Creature",
+            "Vigilance\nWhen this creature enters, target player reveals all nonland cards in their hand. You may choose one of those cards. If you do, that player exiles it and conjures a card named Juggernaut into their hand.",
+        ),
+    ] {
+        let face = parse_named_face(text, name, &[ty]);
+        let effects = face_effects(&face);
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::RevealHand {
+                    choice_optional: true,
+                    ..
+                }
+            )),
+            "{name}: {effects:?}"
+        );
+        assert!(
+            effects.iter().any(|effect| matches!(
+                effect,
+                Effect::ChooseFromZone {
+                    candidate_source: ZoneChoiceCandidateSource::Legacy,
+                    ..
+                }
+            )),
+            "{name}: {effects:?}"
+        );
+    }
 }
 
 /// CR 119.3: "lose N life for each <unread>" fails closed instead of losing N.
@@ -121356,6 +121615,7 @@ fn vulcan_mind_meld_parses_subject_exiles_and_exiler_grant() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { .. },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             }
         ),
         "{:?}",
@@ -121381,6 +121641,7 @@ fn vulcan_mind_meld_parses_subject_exiles_and_exiler_grant() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { .. },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             }
         ),
         "{:?}",
@@ -121448,6 +121709,7 @@ fn fused_subject_look_exile_preserves_or_rejects_the_complete_instruction() {
         Effect::HideawayConceal {
             target: TargetFilter::TrackedSet { id },
             grantee: Some(PermissionGrantee::ObjectExiler),
+            face_down: crate::types::ability::ExileConcealment::FaceDown,
         } if id == &TrackedSetId(0)
     ));
 

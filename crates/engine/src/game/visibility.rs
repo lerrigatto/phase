@@ -5760,23 +5760,36 @@ fn event_visible_to_viewer(
             record,
             ..
         } => can_view_private_for_player(record.owner),
-        // CR 702.143a: foretell exiles a hand card face down. The zone-change
-        // record snapshots its real name, so it is visible only to a viewer
-        // who may look at that face-down exiled card.
+        // CR 400.2 + CR 406.3 + CR 702.143a: a face-down hand exile. While the
+        // card is still in exile, its live look rules decide. Once it has left
+        // exile in the same batch, the event-time mark
+        // (`zones::mark_face_down_in_exile`) keeps it private to the hand's owner,
+        // who held it (CR 402.3).
         GameEvent::ZoneChanged {
             object_id,
             from: Some(Zone::Hand),
             to: Zone::Exile,
+            record,
             ..
-        } => state.objects.get(object_id).is_none_or(|obj| {
-            !obj.face_down
-                || face_down_exile_visible_to_viewer(
-                    state,
-                    *object_id,
-                    obj,
-                    &can_view_private_for_player,
-                )
-        }),
+        } => {
+            let exiled_face_down = record
+                .trigger_source_context
+                .as_ref()
+                .is_some_and(|context| context.face_down);
+            match state.objects.get(object_id) {
+                Some(obj) if obj.zone == Zone::Exile => {
+                    !obj.face_down
+                        || face_down_exile_visible_to_viewer(
+                            state,
+                            *object_id,
+                            obj,
+                            &can_view_private_for_player,
+                        )
+                }
+                _ if exiled_face_down => can_view_private_for_player(record.owner),
+                _ => true,
+            }
+        }
         // A hidden search can move its selected card out of Exile again while
         // the same resolution is still producing events.  The record is the only
         // durable marker; the live object has already cleared its exile
@@ -22072,6 +22085,7 @@ mod tests {
             optional: false,
             decline_runs_continuation: false,
             cardinality: ObjectSelectionCardinality::AnyNumber,
+            purpose: crate::types::game_state::RevealChoicePurpose::SelectCardsToReveal,
             pending_mana_ability: None,
         };
 
