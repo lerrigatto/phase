@@ -3897,3 +3897,65 @@ fn ai_whose_loss_is_due_repeats_forbidden_ritual_only_when_the_opponent_cannot_a
         }
     }
 }
+
+#[test]
+fn probe_ai_answers_scroll_rack() {
+    let db = &engine::database::CardDatabase::from_integration_fixture_cached()
+        .expect("integration fixture should load");
+    for difficulty in EVERY_DIFFICULTY {
+        let mut scenario = GameScenario::new();
+        scenario.at_phase(Phase::PreCombatMain);
+        let rack = scenario.add_real_card(P0, "Scroll Rack", Zone::Battlefield, db);
+        for i in 0..3 {
+            scenario.add_card_to_hand(P0, &format!("Hand {i}"));
+            scenario.add_card_to_library_top(P0, &format!("Library {i}"));
+        }
+        scenario.with_mana_pool(
+            P0,
+            vec![ManaUnit::new(
+                ManaType::Colorless,
+                ObjectId(0),
+                false,
+                vec![],
+            )],
+        );
+        let mut runner = scenario.build();
+        runner
+            .act(GameAction::ActivateAbility {
+                source_id: rack,
+                ability_index: 0,
+                payment_mode: CastPaymentMode::Auto,
+            })
+            .expect("activate");
+        let config = create_config(difficulty, Platform::Native);
+        let mut rng = SmallRng::seed_from_u64(7);
+        for step in 0..60 {
+            let state = runner.state().clone();
+            if matches!(state.waiting_for, WaitingFor::Priority { .. }) && state.stack.is_empty() {
+                break;
+            }
+            let player = state.waiting_for.acting_player().unwrap_or(P0);
+            let action = choose_action(&state, player, &config, &mut rng);
+            eprintln!(
+                "[AI {difficulty:?}] step {step} {:?} -> {action:?}",
+                format!("{:?}", state.waiting_for)
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+            );
+            let action = action.expect("AI returns an action");
+            runner.act(action).expect("AI action applies");
+        }
+        let s = runner.state();
+        eprintln!(
+            "[AI {difficulty:?}] END stack={} waiting={:?} hand={:?} exile={:?}",
+            s.stack.len(),
+            format!("{:?}", s.waiting_for)
+                .chars()
+                .take(80)
+                .collect::<String>(),
+            s.players[0].hand,
+            s.exile
+        );
+    }
+}
