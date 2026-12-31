@@ -7,7 +7,7 @@
 //!
 //! CR 113.7a: the activated ability exists independently of Scroll Rack, so it
 //! still resolves after Ghostly Flicker returned Rack as a new object (CR 400.7).
-//! CR 607.2a: "that many" and "the exiled cards" are the cards this ability's
+//! CR 608.2c: "that many" and "the exiled cards" are the cards this ability's
 //! own instruction exiled, which it finds in the same resolution.
 
 use engine::game::scenario::{GameScenario, P0};
@@ -29,7 +29,7 @@ const SCROLL_RACK: &str = "{1}, {T}: Exile any number of cards from your hand fa
 const GHOSTLY_FLICKER: &str = "Exile two target artifacts, creatures, and/or lands you control, \
      then return those cards to the battlefield under your control.";
 
-/// CR 113.7a + CR 607.2a: Rack's ability resolves after Ghostly Flicker
+/// CR 113.7a + CR 608.2c: Rack's ability resolves after Ghostly Flicker
 /// returned Rack. It exiles both hand cards, puts the top two library cards into
 /// hand, lets its controller look at the two exiled cards, and puts them back on
 /// top of the library in the order the owner chooses (CR 401.4).

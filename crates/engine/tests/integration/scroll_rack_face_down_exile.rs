@@ -486,7 +486,7 @@ fn single_exiled_card_event_stays_private() {
 
 /// CR 113.7a + CR 406.3: Shatter ("Destroy target artifact.") destroys Rack in
 /// response. The ability still resolves; its controller still looks at the
-/// cards it exiled (its linked-exile LKI, CR 607.2a) and arranges them.
+/// cards it exiled (its linked-exile LKI, CR 608.2c + CR 113.7a) and arranges them.
 #[test]
 fn rack_destroyed_in_response_still_resolves() {
     let (mut board, shatter) = rack_board(2, 3, |scenario, db| {
