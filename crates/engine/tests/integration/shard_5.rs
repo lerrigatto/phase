@@ -134,6 +134,7 @@ mod scoped_unless_payer_per_iteration;
 mod scoped_unless_sacrifice_token;
 mod screaming_nemesis_life_lock;
 mod scroll_of_fate_manifest_from_hand;
+mod scroll_rack_face_down_exile;
 mod scroll_rack_linked_exile;
 mod scry_choice_not_clobbered_by_triggers;
 mod scry_substituted_draw_per_card_replacement;
