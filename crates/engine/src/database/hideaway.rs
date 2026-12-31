@@ -28,8 +28,8 @@
 //!    `visibility.rs` grants the controller the CR 702.75a look-permission.
 
 use crate::types::ability::{
-    AbilityDefinition, AbilityKind, DigSource, Effect, QuantityExpr, TargetFilter,
-    TriggerDefinition,
+    AbilityDefinition, AbilityKind, DigSource, Effect, ExileConcealment, QuantityExpr,
+    TargetFilter, TriggerDefinition,
 };
 use crate::types::card::CardFace;
 use crate::types::keywords::Keyword;
@@ -105,6 +105,7 @@ fn hideaway_trigger(n: u32) -> TriggerDefinition {
         Effect::HideawayConceal {
             target: TargetFilter::ParentTarget,
             grantee: None,
+            face_down: ExileConcealment::FaceDown,
         },
     ));
 

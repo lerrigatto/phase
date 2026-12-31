@@ -8815,6 +8815,7 @@ fn append_conceal_sub_ability(
         Effect::HideawayConceal {
             target,
             grantee: Some(grantee),
+            face_down: ExileConcealment::FaceDown,
         },
     ));
     let mut cursor = previous;
@@ -18430,6 +18431,7 @@ mod tests {
                 Effect::HideawayConceal {
                     target: TargetFilter::ParentTarget,
                     grantee: Some(PermissionGrantee::AbilityController),
+                    face_down: ExileConcealment::FaceDown,
                 }
             ),
             "first sub must be the conceal, got {:?}",
@@ -18535,6 +18537,7 @@ mod tests {
                         Effect::HideawayConceal {
                             target: TargetFilter::TrackedSet { id },
                             grantee: Some(PermissionGrantee::ObjectExiler),
+                            face_down: ExileConcealment::FaceDown,
                         } if id.0 == 0
                     ),
                     "conceal binds the just-published set, got {:?}",

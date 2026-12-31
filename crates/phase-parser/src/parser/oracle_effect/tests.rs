@@ -28642,6 +28642,7 @@ fn gonti_night_minister_look_and_exile_face_down_fuses_to_exile_top() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { id },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             } if id == &TrackedSetId(0)
         ),
         "conceal binds the just-published set, got {:?}",
@@ -28758,6 +28759,7 @@ fn exile_then_play_from_exile_grant_binds_to_tracked_set() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { id },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             } if id == &TrackedSetId(0)
         ),
         "conceal binds the just-published set, got {:?}",
@@ -56380,8 +56382,9 @@ fn scroll_rack_activated_effect_chain() {
         &Effect::HideawayConceal {
             target: TargetFilter::ExiledBySource,
             grantee: Some(crate::types::ability::PermissionGrantee::AbilityController),
+            face_down: crate::types::ability::ExileConcealment::Public,
         },
-        "expected the controller's look at the exiled cards"
+        "expected the controller's look at the exiled cards, leaving their faces as they are"
     );
     assert!(
         matches!(
@@ -121612,6 +121615,7 @@ fn vulcan_mind_meld_parses_subject_exiles_and_exiler_grant() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { .. },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             }
         ),
         "{:?}",
@@ -121637,6 +121641,7 @@ fn vulcan_mind_meld_parses_subject_exiles_and_exiler_grant() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { .. },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             }
         ),
         "{:?}",
@@ -121704,6 +121709,7 @@ fn fused_subject_look_exile_preserves_or_rejects_the_complete_instruction() {
         Effect::HideawayConceal {
             target: TargetFilter::TrackedSet { id },
             grantee: Some(PermissionGrantee::ObjectExiler),
+            face_down: crate::types::ability::ExileConcealment::FaceDown,
         } if id == &TrackedSetId(0)
     ));
 

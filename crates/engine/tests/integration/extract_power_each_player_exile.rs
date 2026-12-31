@@ -33,7 +33,9 @@ use engine::game::scenario::{GameRunner, GameScenario};
 use engine::game::scenario_db::GameScenarioDbExt;
 use engine::game::triggers::drain_order_triggers_with_identity;
 use engine::parser::oracle::parse_oracle_text;
-use engine::types::ability::{Effect, PermissionGrantee, PlayerFilter, TargetFilter};
+use engine::types::ability::{
+    Effect, ExileConcealment, PermissionGrantee, PlayerFilter, TargetFilter,
+};
 use engine::types::actions::GameAction;
 use engine::types::game_state::{CastPaymentMode, WaitingFor};
 use engine::types::identifiers::ObjectId;
@@ -407,6 +409,7 @@ fn extract_power_ability_carries_all_player_scope() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { .. },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: ExileConcealment::FaceDown,
             }
         ),
         "the immediate sub-ability must be the HideawayConceal look grant; got {:?}",

@@ -6209,6 +6209,7 @@ pub(super) fn lower_hand_reveal_ast(ast: HandRevealImperativeAst) -> Effect {
         } => Effect::HideawayConceal {
             target: TargetFilter::ExiledBySource,
             grantee: Some(crate::types::ability::PermissionGrantee::AbilityController),
+            face_down: crate::types::ability::ExileConcealment::Public,
         },
         HandRevealImperativeAst::LookAt {
             target,
@@ -21843,6 +21844,7 @@ fn lower_imperative_family_clause(ast: ImperativeFamilyAst) -> ParsedEffectClaus
                         id: crate::types::identifiers::TrackedSetId(0),
                     },
                     grantee: Some(crate::types::ability::PermissionGrantee::ObjectExiler),
+                    face_down: crate::types::ability::ExileConcealment::FaceDown,
                 },
             )));
             clause

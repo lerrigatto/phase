@@ -7751,6 +7751,7 @@ fn trigger_combat_damage_look_then_exile_face_down_grants_impulse_play() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { id },
                 grantee: Some(crate::types::ability::PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             } if id == &TrackedSetId(0)
         ),
         "conceal binds the just-published set, got: {:?}",

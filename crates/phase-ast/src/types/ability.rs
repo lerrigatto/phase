@@ -70,6 +70,12 @@ impl ExileConcealment {
     pub fn is_public(&self) -> bool {
         matches!(self, Self::Public)
     }
+
+    /// Serde default for fields whose absent value means "concealed" (the
+    /// Hideaway conceal step), unlike the type's `Public` `Default`.
+    pub fn face_down() -> Self {
+        Self::FaceDown
+    }
 }
 
 impl From<bool> for ExileConcealment {
@@ -27600,10 +27606,9 @@ pub enum Effect {
     /// `Effect::ExileTop` rewrite the same step targets the just-published set
     /// (`TrackedSetId(0)` sentinel — ExileTop publishes a set but binds no
     /// targets) to keep the CR 406.3 look the rewrite erased, or `ExiledBySource`
-    /// with `grantee: Some(AbilityController)` for an instruction to look at the
-    /// source's face-down exiled cards (CR 406.3, CR 701.20e), which leaves each
-    /// card's face as it is and latches the look only on the face-down cards.
-    /// Resolver: `game/effects/hideaway.rs`.
+    /// (the source's linked exile pile) for an instruction to look at the
+    /// source's exiled cards. `face_down` selects what the step does to each
+    /// card's face. Resolver: `game/effects/hideaway.rs`.
     HideawayConceal {
         #[serde(default = "default_target_filter_parent")]
         target: TargetFilter,
@@ -27611,6 +27616,15 @@ pub enum Effect {
         /// leaves it with the source's controller (CR 702.75a).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         grantee: Option<PermissionGrantee>,
+        /// What the step does to each card's face: `FaceDown` turns it face
+        /// down (the conceal step, CR 702.75a / CR 406.3); `Public` leaves each
+        /// card's face as it is and latches the look only on face-down cards
+        /// (a look instruction, CR 406.3 + CR 701.20e).
+        #[serde(
+            default = "ExileConcealment::face_down",
+            skip_serializing_if = "ExileConcealment::is_face_down"
+        )]
+        face_down: ExileConcealment,
     },
     /// CR 509.1g + CR 506.3e + CR 707.2: For each attacking creature matched by
     /// `source_filter`, create a token that's a copy of it and put that token
@@ -57644,6 +57658,62 @@ mod tests {
         assert_eq!(concealed_json["face_down_in_exile"], true);
         let round_trip: AbilityDefinition = serde_json::from_value(concealed_json).unwrap();
         assert_eq!(round_trip.face_down_in_exile, ExileConcealment::FaceDown);
+    }
+
+    #[test]
+    fn hideaway_conceal_face_down_defaults_to_concealing_and_keeps_wire_shape() {
+        // Legacy payloads carry no `face_down` field and must still conceal.
+        let legacy: Effect = serde_json::from_value(serde_json::json!({
+            "type": "HideawayConceal",
+            "target": {"type": "ParentTarget"}
+        }))
+        .unwrap();
+        let Effect::HideawayConceal { face_down, .. } = legacy else {
+            panic!("legacy HideawayConceal JSON decoded to another effect");
+        };
+        assert_eq!(
+            face_down,
+            ExileConcealment::FaceDown,
+            "a legacy HideawayConceal without `face_down` stopped concealing"
+        );
+
+        let conceal = Effect::HideawayConceal {
+            target: TargetFilter::ParentTarget,
+            grantee: None,
+            face_down: ExileConcealment::FaceDown,
+        };
+        let conceal_json = serde_json::to_value(&conceal).unwrap();
+        assert!(
+            conceal_json.get("face_down").is_none(),
+            "the conceal step changed its serialized shape: {conceal_json}"
+        );
+
+        let look = Effect::HideawayConceal {
+            target: TargetFilter::ExiledBySource,
+            grantee: Some(PermissionGrantee::AbilityController),
+            face_down: ExileConcealment::Public,
+        };
+        let look_json = serde_json::to_value(&look).unwrap();
+        assert_eq!(
+            look_json["face_down"],
+            serde_json::Value::Bool(false),
+            "the look instruction must serialize `face_down: false`"
+        );
+        let round_trip: Effect = serde_json::from_value(look_json).unwrap();
+        assert!(
+            round_trip == look,
+            "the look instruction did not round-trip as a look instruction"
+        );
+
+        let non_bool = serde_json::from_value::<Effect>(serde_json::json!({
+            "type": "HideawayConceal",
+            "target": {"type": "ExiledBySource"},
+            "face_down": "x"
+        }));
+        assert!(
+            non_bool.is_err(),
+            "a non-boolean `face_down` was accepted instead of rejected"
+        );
     }
 
     #[test]

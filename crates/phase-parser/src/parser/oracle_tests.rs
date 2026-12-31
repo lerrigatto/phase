@@ -17782,6 +17782,7 @@ fn scarlet_witch_look_then_exile_keeps_the_look() {
             Effect::HideawayConceal {
                 target: TargetFilter::TrackedSet { id },
                 grantee: Some(PermissionGrantee::ObjectExiler),
+                face_down: crate::types::ability::ExileConcealment::FaceDown,
             } if id == &TrackedSetId(0)
         ),
         "conceal binds the just-published set, got {:?}",
