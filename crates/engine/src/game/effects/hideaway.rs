@@ -21,9 +21,9 @@
 //! An instruction to look at the source's face-down exiled cards ("Then look at
 //! the exiled cards", Scroll Rack) resolves here too, with target
 //! `TargetFilter::ExiledBySource` and grantee `AbilityController`: it reads the
-//! source's linked pile at resolution and latches the controller's CR 406.3 look
-//! on each card. The cards are already face down, so turning them face down is a
-//! no-op.
+//! source's linked pile at resolution and leaves each card's face as it is. It
+//! latches the controller's CR 406.3 look only on the face-down cards; a face-up
+//! exiled card may already be examined by any player (CR 406.3).
 
 use crate::game::effects::grant_permission;
 use crate::game::targeting::resolved_object_ids_for_filter;
@@ -33,7 +33,9 @@ use crate::types::game_state::{GameState, LookGrant};
 use crate::types::zones::Zone;
 
 /// CR 702.75a: Conceal the just-exiled card — turn it face down and link it to
-/// the Hideaway source.
+/// the Hideaway source. CR 406.3: for a look instruction (target
+/// `ExiledBySource`), latch the grantee's look on the source's face-down exiled
+/// cards without changing any card's face.
 pub fn resolve(
     state: &mut GameState,
     ability: &ResolvedAbility,
@@ -52,14 +54,22 @@ pub fn resolve(
         }
         other => resolved_object_ids_for_filter(state, ability, other),
     };
+    // CR 406.3: exiled cards are face up unless an instruction says otherwise.
+    // The conceal step exiles its card face down; a look instruction leaves
+    // each card's face as it is.
+    let conceals = !matches!(target, TargetFilter::ExiledBySource);
     for obj_id in exiled {
         // CR 406.3: only a card actually in exile (placed there by the preceding
         // Dig) is concealed; guard against a card that left exile via a
         // replacement before this step resolves. A single mutable lookup serves
-        // both the zone guard and the face-down flip; the borrow ends before the
-        // exile-link push below re-borrows `state`.
+        // the zone guard, the face-down flip and the face check; the borrow ends
+        // before the exile-link push below re-borrows `state`.
         match state.objects.get_mut(&obj_id) {
-            Some(obj) if obj.zone == Zone::Exile => obj.face_down = true,
+            Some(obj) if obj.zone == Zone::Exile && conceals => obj.face_down = true,
+            // CR 406.3: a look instruction admits the player only to a face-down
+            // card; a face-up exiled card may already be examined by any player,
+            // so it gets no look link.
+            Some(obj) if obj.zone == Zone::Exile && obj.face_down => {}
             _ => continue,
         }
         // CR 406.3 + CR 608.2c: the player admitted to look. With no grantee
@@ -85,4 +95,99 @@ pub fn resolve(
         subject: None,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::exile_links::push_tracked_by_source;
+    use crate::game::zones::create_object;
+    use crate::types::ability::PermissionGrantee;
+    use crate::types::game_state::ExileLinkKind;
+    use crate::types::identifiers::{CardId, ObjectId};
+    use crate::types::player::PlayerId;
+
+    fn link_kind(state: &GameState, exiled_id: ObjectId, source_id: ObjectId) -> &ExileLinkKind {
+        &state
+            .exile_links
+            .iter()
+            .find(|link| link.exiled_id == exiled_id && link.source_id == source_id)
+            .expect("exiled card lost its link to the source")
+            .kind
+    }
+
+    /// CR 406.3: a look instruction ("look at the exiled cards") leaves each
+    /// linked card's face as it is and latches the look only on face-down cards.
+    #[test]
+    fn look_instruction_keeps_faces_and_latches_look_only_on_face_down_cards() {
+        // Arrange
+        let mut state = GameState::new_two_player(7);
+        let source = create_object(
+            &mut state,
+            CardId(1),
+            PlayerId(0),
+            "Linked-exile source".into(),
+            Zone::Battlefield,
+        );
+        let face_up = create_object(
+            &mut state,
+            CardId(2),
+            PlayerId(0),
+            "Face-up exiled card".into(),
+            Zone::Exile,
+        );
+        let face_down = create_object(
+            &mut state,
+            CardId(3),
+            PlayerId(0),
+            "Face-down exiled card".into(),
+            Zone::Exile,
+        );
+        state
+            .objects
+            .get_mut(&face_down)
+            .expect("face-down card exists")
+            .face_down = true;
+        push_tracked_by_source(&mut state, face_up, source);
+        push_tracked_by_source(&mut state, face_down, source);
+        let ability = ResolvedAbility::new(
+            Effect::HideawayConceal {
+                target: TargetFilter::ExiledBySource,
+                grantee: Some(PermissionGrantee::AbilityController),
+            },
+            vec![],
+            source,
+            PlayerId(0),
+        );
+        let mut events = Vec::new();
+
+        // Act
+        resolve(&mut state, &ability, &mut events).expect("look instruction resolves");
+
+        // Assert
+        assert!(
+            state.objects[&face_down].face_down,
+            "look instruction turned a face-down exiled card face up"
+        );
+        assert!(
+            matches!(
+                link_kind(&state, face_down, source),
+                ExileLinkKind::HideawayLookable {
+                    grant: LookGrant::Player { player: PlayerId(0) },
+                    lookers,
+                    ..
+                } if lookers.contains(&PlayerId(0))
+            ),
+            "look instruction did not let its controller look at the face-down exiled card"
+        );
+        assert!(
+            !state.objects[&face_up].face_down,
+            "look instruction turned a face-up exiled card face down"
+        );
+        assert_eq!(
+            link_kind(&state, face_up, source),
+            &ExileLinkKind::TrackedBySource,
+            "look instruction changed the link kind of a face-up exiled card"
+        );
+    }
 }

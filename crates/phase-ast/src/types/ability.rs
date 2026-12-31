@@ -27601,8 +27601,9 @@ pub enum Effect {
     /// (`TrackedSetId(0)` sentinel — ExileTop publishes a set but binds no
     /// targets) to keep the CR 406.3 look the rewrite erased, or `ExiledBySource`
     /// with `grantee: Some(AbilityController)` for an instruction to look at the
-    /// source's face-down exiled cards (CR 406.3, CR 701.20e); turning them face
-    /// down is then a no-op. Resolver: `game/effects/hideaway.rs`.
+    /// source's face-down exiled cards (CR 406.3, CR 701.20e), which leaves each
+    /// card's face as it is and latches the look only on the face-down cards.
+    /// Resolver: `game/effects/hideaway.rs`.
     HideawayConceal {
         #[serde(default = "default_target_filter_parent")]
         target: TargetFilter,

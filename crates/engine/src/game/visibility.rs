@@ -5760,9 +5760,6 @@ fn event_visible_to_viewer(
             record,
             ..
         } => can_view_private_for_player(record.owner),
-        // CR 702.143a: foretell exiles a hand card face down. The zone-change
-        // record snapshots its real name, so it is visible only to a viewer
-        // who may look at that face-down exiled card.
         // CR 400.2 + CR 406.3 + CR 702.143a: a face-down hand exile. While the
         // card is still in exile, its live look rules decide. Once it has left
         // exile in the same batch, the event-time mark
